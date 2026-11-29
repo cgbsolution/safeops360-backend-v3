@@ -112,6 +112,9 @@ from app.routers import (
     signals,
     training,
     users,
+    vision_admin,
+    vision_edge,
+    vision_review,
     workflow,
     workflow_definitions,
 )
@@ -302,6 +305,17 @@ _ROUTERS = {
     # is per-form rather than per-router, so a licence code here would be the
     # wrong granularity anyway.
     "form_engine": form_engine,
+    # SafeOps Vision (camera findings -> reviewable candidates -> observations).
+    # Mounted UNGATED for the same reason as loto / alerts: VISION is registered
+    # in the licensing model, but the signed licence predates it, so gating it
+    # via ROUTER_MODULE would 403 the whole module. The real gates meanwhile are
+    # VisionPlantSettings.enabled (default OFF per plant), VISION.* RBAC on every
+    # endpoint, and the device token on /api/vision/edge/*. Add "vision_*":
+    # "VISION" to ROUTER_MODULE once a VISION-inclusive licence is issued.
+    # vision_edge first: its /api/vision/edge/* paths must not be shadowed.
+    "vision_edge": vision_edge,
+    "vision_admin": vision_admin,
+    "vision_review": vision_review,
 }
 
 

@@ -30,6 +30,7 @@ from app.models.near_miss import NearMiss
 from app.models.observation import Observation
 from app.models.permit import Permit
 from app.models.training_engine import TrainingAssignment
+from app.models.vision import VisionCandidate
 
 
 @dataclass(frozen=True)
@@ -518,6 +519,40 @@ SPECS: dict[str, FlowSpec] = {
             "A lockout is open from the moment the first lock goes on until "
             "the closure sign-off; there is no scheduled due date, so ageing "
             "reads as how long energy has been isolated."
+        ),
+    ),
+    # ── SafeOps Vision ───────────────────────────────────────────────────────
+    # Camera findings are a review queue: open while awaiting a reviewer, closed
+    # once accepted (an observation now exists), rejected, merged or expired.
+    # The finding's own date is when the camera first saw it; "closed at" is the
+    # review decision, so the closure average reads as review latency.
+    "vision": FlowSpec(
+        key="vision",
+        label="Camera Findings",
+        href="/vision/review",
+        model=VisionCandidate,
+        ref_column="number",
+        date_column="firstSeenAt",
+        status_column="status",
+        open_states=("PENDING_ENRICHMENT", "PENDING_REVIEW"),
+        terminal_states=("ACCEPTED", "AUTO_ACCEPTED", "REJECTED", "MERGED", "EXPIRED"),
+        plant_column="plantId",
+        area_column="areaId",
+        closed_at_column="reviewedAt",
+        owner_column="reviewedById",
+        status_drill_param="status",
+        dimensions=(
+            Dimension("severity", "Severity", "severity", drill_param="severity", order=_SEV),
+            Dimension("rule", "Rule", "ruleCode", drill_param="ruleCode"),
+            Dimension("source", "Source", "source"),
+            Dimension("area", "Area", "areaId", lookup="area", drill_param="areaId"),
+            Dimension("plant", "Plant", "plantId", lookup="plant"),
+        ),
+        open_meaning="camera findings still awaiting a reviewer's decision",
+        notes=(
+            "A finding is closed by a review decision; auto-accepted findings close at "
+            "promotion. Context-suppressed findings (authorised by a live permit or an "
+            "active isolation) count as closed — they are rejected with a recorded reason."
         ),
     ),
 }

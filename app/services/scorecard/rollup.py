@@ -314,7 +314,103 @@ async def compute_month(
                 "the rates are derived from it; the register needs reconciling.",
             ))
 
+    # ── Leading: SafeOps Vision (camera-observed PPE compliance, review latency) ──
+    # In a savepoint: a failure here must not abort the month's other indicators.
+    try:
+        async with db.begin_nested():
+            vin = await _vision_inputs(db, site_id=site_id, year=year, month=month)
+    except Exception as e:  # noqa: BLE001
+        log.warning("scorecard vision inputs failed for %s %s-%s: %s", site_id, year, month, e)
+        vin = {"hasVision": False}
+    apply_vision(v, gaps, src, vin)
+
     return f
+
+
+# ── SafeOps Vision indicators ────────────────────────────────────────────────
+# Labels MUST equal the Indicator labels in payload.INDICATORS so a gap renders
+# inline against its tile.
+VISION_PPE_LABEL = "Camera-observed PPE compliance"
+VISION_REVIEW_LABEL = "Median time to review camera findings"
+VISION_PPE_RULES = ("PPE_HELMET_MISSING", "PPE_VEST_MISSING", "WORK_AT_HEIGHT_NO_HARNESS")
+MAX_REVIEW_SAMPLES = 2000
+
+
+def camera_ppe_compliance_pct(ppe_accepted: int, coverage_hours: float | None) -> float | None:
+    """1 − accepted camera PPE findings per camera-hour of coverage, as a %.
+    None (cannot be computed) without coverage hours — never 0. Floored at 0."""
+    if not coverage_hours or coverage_hours <= 0:
+        return None
+    return round(100.0 * max(0.0, 1.0 - int(ppe_accepted) / float(coverage_hours)), 1)
+
+
+def median_hours(values: list[float] | None) -> float | None:
+    vals = sorted(float(x) for x in (values or []) if x is not None and float(x) >= 0)
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    m = vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    return round(m, 2)
+
+
+def apply_vision(v: dict[str, Any], gaps: list[Gap], src: dict[str, Any], vin: dict[str, Any]) -> None:
+    """Write the two Vision indicators, their gaps and their re-aggregation
+    inputs onto one plant-month (pure)."""
+    hours = float(vin.get("coverageHours") or 0.0)
+    ppe = int(vin.get("ppeAccepted") or 0)
+    review = list(vin.get("reviewHours") or [])
+    v["cameraPpeCompliancePct"] = camera_ppe_compliance_pct(ppe, hours)
+    v["visionReviewMedianHours"] = median_hours(review)
+    # Always keep the re-aggregation inputs (zeros for a non-Vision site) so a
+    # quarter / all-sites cell mixing Vision and non-Vision plants still derives.
+    src["visionInputs"] = {"ppeAccepted": ppe, "coverageHours": round(hours, 3),  # type: ignore[assignment]
+                           "reviewHours": [round(float(x), 3) for x in review[:MAX_REVIEW_SAMPLES]]}
+    if not vin.get("hasVision"):
+        # A site that has never run Vision: both indicators are NULL (rendered
+        # "—"), but no data-completeness gap is raised — a module the site
+        # doesn't use is not missing data, and it must not clutter the banner.
+        return
+    if v["cameraPpeCompliancePct"] is None:
+        gaps.append(Gap(VISION_PPE_LABEL,
+                        "cannot be computed — no camera coverage hours were recorded for this site in this month"))
+    else:
+        src["cameraPpeCompliancePct"] = "SafeOps Vision — 1 − accepted PPE findings per camera-hour of coverage"
+    if v["visionReviewMedianHours"] is None:
+        gaps.append(Gap(VISION_REVIEW_LABEL, "cannot be computed — no camera findings were reviewed in this month"))
+    else:
+        src["visionReviewMedianHours"] = "SafeOps Vision — human review decisions, queue entry to decision"
+
+
+async def _vision_inputs(db: AsyncSession, *, site_id: str, year: int, month: int) -> dict[str, Any]:
+    """Numerators/denominators for the Vision indicators (empty when Vision is
+    not installed on this deployment)."""
+    from datetime import date  # noqa: PLC0415
+
+    if (await db.execute(text("""SELECT to_regclass('"VisionCandidate"')"""))).scalar() is None:
+        return {"hasVision": False}
+    t0 = datetime(year, month, 1, tzinfo=timezone.utc)
+    t1 = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=timezone.utc)
+    d0, d1 = date(year, month, 1), date(t1.year, t1.month, 1)
+    has = (await _rows(db, '''SELECT EXISTS (SELECT 1 FROM "VisionCamera" WHERE "plantId" = :s)
+                                  OR EXISTS (SELECT 1 FROM "VisionPlantSettings" WHERE "plantId" = :s AND enabled) AS v''',
+                       s=site_id))[0]["v"]
+    if not has:  # no camera was ever registered here: nothing to count, both indicators are gaps
+        return {"hasVision": False}
+    secs = (await _rows(db, '''SELECT COALESCE(sum("onlineSeconds"), 0) AS s FROM "VisionCameraCoverage"
+                                 WHERE "plantId" = :s AND day >= :d0 AND day < :d1''', s=site_id, d0=d0, d1=d1))[0]["s"]
+    ppe = (await _rows(db, '''SELECT count(*) AS n FROM "VisionCandidate"
+                                WHERE "plantId" = :s AND "ruleCode" = ANY(:rules)
+                                  AND status IN ('ACCEPTED', 'AUTO_ACCEPTED')
+                                  AND "firstSeenAt" >= :t0 AND "firstSeenAt" < :t1''',
+                       s=site_id, rules=list(VISION_PPE_RULES), t0=t0, t1=t1))[0]["n"]
+    review = [float(r["h"]) for r in await _rows(db, '''
+        SELECT EXTRACT(EPOCH FROM (r."decidedAt" - c."createdAt")) / 3600.0 AS h
+          FROM "VisionReview" r JOIN "VisionCandidate" c ON c.id = r."candidateId"
+         WHERE c."plantId" = :s AND NOT r."isSystem" AND r.decision IN ('ACCEPT', 'ACCEPT_EDITED', 'REJECT')
+           AND r."decidedAt" >= :t0 AND r."decidedAt" < :t1
+         ORDER BY 1 LIMIT 2000''', s=site_id, t0=t0, t1=t1) if r["h"] is not None]
+    return {"hasVision": bool(has), "coverageHours": int(secs or 0) / 3600.0, "ppeAccepted": int(ppe or 0),
+            "reviewHours": review}
 
 
 async def upsert_period(
@@ -421,7 +517,12 @@ async def run_rollup(
 
 __all__ = [
     "RATE_BASE",
+    "VISION_PPE_LABEL",
+    "VISION_REVIEW_LABEL",
     "Gap",
+    "apply_vision",
+    "camera_ppe_compliance_pct",
+    "median_hours",
     "PeriodFacts",
     "compute_month",
     "period_key",

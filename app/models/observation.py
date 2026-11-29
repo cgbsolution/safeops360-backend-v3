@@ -225,6 +225,14 @@ class Observation(Base, IdMixin):
     # need a separate aiTriage field.
     closureTriggers: Mapped[list | None] = mapped_column(JSON)
 
+    # ─── Provenance channel (SafeOps Vision) ───
+    # NULL for every channel that existed before it (form, capture, integration,
+    # Snap); 'CCTV_AI' when the observation was promoted from a camera finding,
+    # with `visionCandidateId` pointing back at the VisionCandidate. Hand DDL:
+    # prisma/apply-vision-ddl.ts — apply it BEFORE deploying this mapping.
+    sourceChannel: Mapped[str | None] = mapped_column(String)
+    visionCandidateId: Mapped[str | None] = mapped_column(String)
+
 
 class ObservationTaxonomy(Base, IdMixin):
     """DuPont STOP category → sub-category master, split by act/condition axis.

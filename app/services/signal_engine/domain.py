@@ -37,6 +37,8 @@ OPEN_PREDICATE: dict[str, str] = {
     "CAPA": "state NOT IN ('CLOSED','CANCELLED','VERIFIED')",
     "PTW": "status::text NOT IN ('CLOSED','CANCELLED','REJECTED','EXPIRED')",
     "CAMS_AUDIT": "status::text NOT IN ('CLOSED','CANCELLED')",
+    # SafeOps Vision: a camera finding is open while it awaits review.
+    "VISION": "status IN ('PENDING_ENRICHMENT','PENDING_REVIEW')",
 }
 
 MODULE_TABLE: dict[str, str] = {
@@ -50,6 +52,7 @@ MODULE_TABLE: dict[str, str] = {
     "HIRA": "HiraStudy",
     "LOTO": "LotoProcedure",
     "TRAINING": "TrainingAssignment",
+    "VISION": "VisionCandidate",
 }
 
 # Modules whose table carries `isDeleted`. Reading a soft-deleted row into a
@@ -67,6 +70,7 @@ MODULE_REF_COLUMN: dict[str, str] = {
     "MOC": "number",
     "HIRA": "number",
     "LOTO": "procedureCode",
+    "VISION": "number",
 }
 
 # The module's own "when did this happen" column.
@@ -78,6 +82,7 @@ MODULE_DATE_COLUMN: dict[str, str] = {
     "PTW": "validFrom",
     "CAMS_AUDIT": "scheduledDate",
     "MOC": "createdAt",
+    "VISION": "firstSeenAt",
 }
 
 

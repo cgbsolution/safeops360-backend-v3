@@ -140,6 +140,10 @@ class ObservationOut(BaseModel):
     # The mobile / web clients render whatever the rules emitted; an empty
     # array or `null` means no agent has fired yet.
     closureTriggers: list[dict] | None = None
+    # Provenance channel: NULL for the pre-existing channels, 'CCTV_AI' for an
+    # observation promoted from a SafeOps Vision camera finding.
+    sourceChannel: str | None = None
+    visionCandidateId: str | None = None
     # Populated by the detail route only (the list route leaves it empty rather
     # than firing a child query per row).
     workersInvolved: list[WorkerInvolvedOut] = []

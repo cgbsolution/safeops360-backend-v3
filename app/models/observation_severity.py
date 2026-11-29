@@ -71,10 +71,17 @@ HAZARD_TIERS = (TIER_STANDARD, TIER_ELEVATED, TIER_HIGH_HAZARD)
 OVERRIDE_SOURCE_OBSERVER_FORM = "OBSERVER_FORM"
 OVERRIDE_SOURCE_CAPTURE_CONVERSION = "CAPTURE_CONVERSION"
 OVERRIDE_SOURCE_EDIT = "EDIT"
+# SafeOps Vision: the PTW/LOTO context raised a camera finding above the matrix
+# suggestion (e.g. hot work with no live permit). A system-derived reason, so the
+# calibration report excludes it like CAPTURE_CONVERSION. The DB CHECK
+# ck_SeverityOverrideLog_source must allow it first (prisma/apply-vision-ddl.ts,
+# "pipeline additions").
+OVERRIDE_SOURCE_VISION_CONTEXT = "VISION_CONTEXT"
 OVERRIDE_SOURCES = (
     OVERRIDE_SOURCE_OBSERVER_FORM,
     OVERRIDE_SOURCE_CAPTURE_CONVERSION,
     OVERRIDE_SOURCE_EDIT,
+    OVERRIDE_SOURCE_VISION_CONTEXT,
 )
 
 # Minimum length of an override justification. Enforced server-side as well as
@@ -224,6 +231,7 @@ __all__ = [
     "OVERRIDE_SOURCE_OBSERVER_FORM",
     "OVERRIDE_SOURCE_CAPTURE_CONVERSION",
     "OVERRIDE_SOURCE_EDIT",
+    "OVERRIDE_SOURCE_VISION_CONTEXT",
     "OVERRIDE_SOURCES",
     "MIN_OVERRIDE_REASON_CHARS",
 ]

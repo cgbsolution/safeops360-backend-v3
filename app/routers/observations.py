@@ -11,6 +11,8 @@ This file is the template for porting the remaining 7 operational modules.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 from datetime import datetime, timezone
 from typing import Any
 
@@ -56,6 +58,10 @@ from app.services.storage import (
     is_storage_configured,
 )
 
+# Set True only by app.services.vision.promotion around its in-process call to
+# create_observation (see the Worker Involved gate below). Never request-settable.
+UNIDENTIFIED_CAMERA_FINDING: ContextVar[bool] = ContextVar("unidentified_camera_finding", default=False)
+
 router = APIRouter(prefix="/api/observations", tags=["observations"])
 
 
@@ -91,6 +97,9 @@ async def _has_uploaded_attachment(db: AsyncSession, user_id: str, observation_i
 @router.get("", response_model=ObservationListResponse)
 async def list_observations(
     status_filter: str | None = None,
+    # Provenance channel filter, e.g. ?source=CCTV_AI for camera-promoted
+    # observations (Observation.sourceChannel). Exact match.
+    source: str | None = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ObservationListResponse:
@@ -114,6 +123,12 @@ async def list_observations(
             stmt = stmt.where(Observation.status == ObservationStatus(status_filter))
         except ValueError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid status: {status_filter}") from e
+
+    if source:
+        token = source.strip().upper()
+        if not token.replace("_", "").isalnum() or len(token) > 40:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid source: {source}")
+        stmt = stmt.where(Observation.sourceChannel == token)
 
     # Newest-created first — platform-wide register convention. Ordering by the
     # user-entered event `date` buried a just-submitted record whenever the
@@ -186,7 +201,13 @@ async def create_observation(
     from app.services import observation_deroster as deroster_svc
 
     _workers_required = deroster_svc.worker_involved_required(payload.type, payload.severity)
-    if _workers_required and not payload.workersInvolved:
+    # SafeOps Vision promotes camera findings through this same handler, and a
+    # camera never identifies a person (privacy non-negotiable: no face
+    # recognition / re-identification). Its promotion code — and only that, it
+    # is an in-process ContextVar no HTTP payload can set — marks the call as an
+    # unidentified camera finding, which waives the naming requirement. The
+    # observation records that the person was not identified.
+    if _workers_required and not payload.workersInvolved and not UNIDENTIFIED_CAMERA_FINDING.get():
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             "At least one worker must be named for a High or Critical severity Unsafe Act.",
@@ -602,10 +623,12 @@ async def delete_observation(
 # Same two-phase upload pattern as IncidentAttachment — see that router for
 # the design notes (init → direct PUT to Supabase signed URL → complete).
 
-VALID_OBS_CATEGORIES = {"INITIAL_PHOTO", "ACTION_EVIDENCE", "VERIFICATION_PHOTO", "DOCUMENT"}
+# VIDEO: camera clips attached by SafeOps Vision promotion (and any uploaded video
+# evidence), instead of filing video under INITIAL_PHOTO.
+VALID_OBS_CATEGORIES = {"INITIAL_PHOTO", "ACTION_EVIDENCE", "VERIFICATION_PHOTO", "DOCUMENT", "VIDEO"}
 ALLOWED_OBS_MIME = {
     "image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic",
-    "video/mp4", "video/quicktime",
+    "video/mp4", "video/quicktime", "video/webm",
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

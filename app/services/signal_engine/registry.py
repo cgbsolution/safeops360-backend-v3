@@ -14,6 +14,7 @@ from app.services.signal_engine.rules import (
     CORRELATION_RULES,
     DATA_QUALITY_RULES,
     STATISTICAL_RULES,
+    VISION_RULES,
     Xcorr019SilentZeroRow,
     Xcorr020ReferenceIntegrity,
 )
@@ -24,6 +25,7 @@ RULES: tuple[SignalRuleImpl, ...] = (
     Xcorr019SilentZeroRow(),  # XCORR-019 — data quality, legacy code
     Xcorr020ReferenceIntegrity(),  # XCORR-020 — data quality, legacy code
     *DATA_QUALITY_RULES,     # XDQ-021..024
+    *VISION_RULES,           # XVIS-001..006 — SafeOps Vision
 )
 
 RULES_BY_CLASS: dict[str, tuple[SignalRuleImpl, ...]] = {

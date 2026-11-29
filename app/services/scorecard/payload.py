@@ -40,7 +40,7 @@ from app.services.scorecard.rollup import quarter_of
 class Indicator:
     key: str
     label: str
-    unit: str          # "count" | "pct" | "rate" | "score"
+    unit: str          # "count" | "pct" | "rate" | "score" | "hours" (a duration, rendered "4.5 h")
     band: str          # "leading" | "lagging"
     goodDirection: str  # "up" | "down" | "neutral"
     numerator: str | None = None
@@ -61,6 +61,15 @@ INDICATORS: tuple[Indicator, ...] = (
     Indicator("leadershipWalksCompletedPct", "Leadership walks completed", "pct", "leading", "up",
               numerator="leadershipWalksCompleted", denominator="leadershipWalksPlanned"),
     Indicator("cultureStageScore", "Safety culture maturity", "score", "leading", "up"),
+    # SafeOps Vision. Both NULL ("cannot be computed", with a gap) rather than 0
+    # when there is nothing to measure — a site without camera coverage has no
+    # compliance rate, not a perfect or a zero one.
+    Indicator("cameraPpeCompliancePct", "Camera-observed PPE compliance", "pct", "leading", "up",
+              note="1 − accepted camera PPE findings (helmet, hi-vis vest, harness) per camera-hour of "
+                   "coverage, from SafeOps Vision. Cannot be computed without camera coverage hours."),
+    Indicator("visionReviewMedianHours", "Median time to review camera findings", "hours", "leading", "down",
+              note="Median hours from a camera finding entering the review queue to a reviewer's accept or "
+                   "reject decision (auto-promoted findings excluded)."),
     Indicator("incidentsTotal", "Incidents", "count", "lagging", "down"),
     # Ahead of LTIs, because a fatality outranks every other outcome on this page.
     # The column is new (see scripts/add_scorecard_fatality_count.py) and was added
@@ -158,6 +167,8 @@ def _aggregate(rows: list[ScorecardPeriod]) -> dict[str, Any]:
     else:
         agg["ltifr"] = agg["trir"] = agg["severityRate"] = None
 
+    _aggregate_vision(rows, agg)
+
     # Scores are a state, not a flow: the mean across the cell's sites/months,
     # over the rows that actually carry one.
     for k in ("cultureStageScore", "perceptionScore"):
@@ -175,6 +186,31 @@ def _aggregate(rows: list[ScorecardPeriod]) -> dict[str, Any]:
     agg["gaps"] = gaps
     agg["rowCount"] = len(rows)
     return agg
+
+
+def _aggregate_vision(rows: list[ScorecardPeriod], agg: dict[str, Any]) -> None:
+    """Camera PPE compliance and review median for a cell, re-derived from the
+    inputs each row keeps in `sources["visionInputs"]` — summed findings over
+    summed coverage hours, and the median of the pooled review durations. A
+    median of medians (or a mean of rates) would be wrong for the same reason
+    averaging LTIFRs is. Rows written before those inputs existed fall back to
+    their stored value only when the cell is a single row."""
+    from app.services.scorecard.rollup import camera_ppe_compliance_pct, median_hours  # noqa: PLC0415
+
+    inputs = [((r.sources or {}).get("visionInputs") if isinstance(r.sources, dict) else None) for r in rows]
+    if rows and all(isinstance(i, dict) for i in inputs):
+        ppe = sum(int(i.get("ppeAccepted") or 0) for i in inputs)  # type: ignore[union-attr]
+        hours = sum(float(i.get("coverageHours") or 0.0) for i in inputs)  # type: ignore[union-attr]
+        pooled = [h for i in inputs for h in (i.get("reviewHours") or [])]  # type: ignore[union-attr]
+        agg["cameraPpeCompliancePct"] = camera_ppe_compliance_pct(ppe, hours)
+        agg["visionReviewMedianHours"] = median_hours(pooled)
+        agg["cameraCoverageHours"] = round(hours, 1)
+        agg["cameraPpeFindings"] = ppe
+    elif len(rows) == 1:
+        agg["cameraPpeCompliancePct"] = rows[0].cameraPpeCompliancePct
+        agg["visionReviewMedianHours"] = rows[0].visionReviewMedianHours
+    else:
+        agg["cameraPpeCompliancePct"] = agg["visionReviewMedianHours"] = None
 
 
 async def build_payload(

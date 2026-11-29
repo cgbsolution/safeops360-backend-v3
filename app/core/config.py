@@ -102,6 +102,15 @@ class Settings(BaseSettings):
     # operator who flips a flag must not take the nightly scan down with it.
     signal_narrative_llm_enabled: bool = False
 
+    # ── Air-gapped deployment ─────────────────────────────────────────────
+    # True on sites with no route to any external model provider. The licence's
+    # `deploymentMode` (ON_PREM | CLOUD) does NOT imply this — some on-prem
+    # sites have internet — so it is its own switch. The licence can also set
+    # it (`featureFlags.airgapped`); either source being true wins. SafeOps
+    # Vision never constructs its enrichment client when this is on
+    # (docs/vision/VISION_DECISIONS.md, A3).
+    airgapped: bool = False
+
     # AI agents (Anthropic Claude). Optional — when unset, the
     # workflow-rule agents (Pattern A: triage / lessons) log a warning
     # and fall through gracefully so the workflow keeps working. The

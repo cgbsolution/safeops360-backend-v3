@@ -48,6 +48,7 @@ _FLOW_PERMISSION: dict[str, str] = {
     "audit": "CAMS.ANALYTICS",
     "ptw": "PTW.READ",
     "loto": "LOTO.READ",
+    "vision": "VISION.READ",
 }
 _INSIGHT_MODULE: dict[str, str] = {
     "observation": "observation",
@@ -67,6 +68,7 @@ _INSIGHT_MODULE: dict[str, str] = {
     "audit": None,
     "ptw": None,
     "loto": None,
+    "vision": None,  # SafeOps Vision's narrative is the Signal Engine (XVIS-*), not Tier-1 insights
 }
 
 

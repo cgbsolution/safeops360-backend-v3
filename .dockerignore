@@ -14,3 +14,9 @@ README.md
 MIGRATION.md
 DEPLOY.md
 tests/
+# SafeOps Vision edge agent has its own image (edge-agent/Dockerfile)
+edge-agent/
+# Licence authority secrets and issued licences must never enter an image
+.licence_keys/
+clients/*.lic
+licence.lic

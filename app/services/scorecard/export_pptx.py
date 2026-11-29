@@ -55,6 +55,8 @@ def _fmt(value: Any, unit: str) -> str:
         return f"{value:g}%"
     if unit in ("rate", "score"):
         return f"{value:g}"
+    if unit == "hours":
+        return f"{value:g} h"
     return f"{int(value):,}"
 
 
@@ -64,7 +66,7 @@ def _movement(cur: Any, prev: Any, unit: str, good: str) -> tuple[str, RGBColor]
     diff = round(float(cur) - float(prev), 2)
     if diff == 0:
         return ("no change", MUTED)
-    suffix = "%" if unit == "pct" else ""
+    suffix = {"pct": "%", "hours": " h"}.get(unit, "")
     txt = f"{'+' if diff > 0 else '−'}{abs(diff):g}{suffix}"
     if good == "neutral":
         return (txt, MUTED)

@@ -40,7 +40,7 @@ from app.services.report_pdf import (
     _s,
 )
 
-_UNIT_SUFFIX = {"pct": "%", "rate": "", "count": "", "score": ""}
+_UNIT_SUFFIX = {"pct": "%", "rate": "", "count": "", "score": "", "hours": " h"}
 
 
 def _fmt(value: Any, unit: str) -> str:
@@ -53,6 +53,8 @@ def _fmt(value: Any, unit: str) -> str:
         return f"{value:g}"
     if unit == "score":
         return f"{value:g}"
+    if unit == "hours":
+        return f"{value:g} h"
     return f"{int(value):,}"
 
 

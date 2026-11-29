@@ -351,6 +351,35 @@ async def _job_ptw_shift_brief(db) -> dict:
     return await shift_brief(db)
 
 
+async def _job_vision_pipeline_tick(db) -> dict:
+    """SafeOps Vision — close idle candidates (+ gated auto-promote, retention
+    dates), the enrichment queue (30 s timeout, template fallback), patrol
+    frames, escalation ack windows, gateway OFFLINE marking, command expiry.
+    Skips until prisma/apply-vision-ddl.ts has created the Vision tables."""
+    from app.services.vision.jobs import pipeline_tick
+    return await pipeline_tick(db)
+
+
+async def _job_vision_patrol_tick(db) -> dict:
+    """SafeOps Vision — due virtual-safety-walk schedules → PATROL_FRAME commands."""
+    from app.services.vision.jobs import patrol_tick
+    return await patrol_tick(db)
+
+
+async def _job_vision_daily_rollup(db) -> dict:
+    """SafeOps Vision — rule performance rollup + auto-promote states, evidence
+    retention (with CAPA / incident holds), heartbeat trimming."""
+    from app.services.vision.jobs import daily_rollup
+    return await daily_rollup(db)
+
+
+async def _job_vision_daily_digest(db) -> dict:
+    """SafeOps Vision — Daily Brief Alert cards; fires once per plant inside the
+    06:00-06:29 plant-local window (every 15 min, deduped per day)."""
+    from app.services.vision.jobs import daily_digest
+    return await daily_digest(db)
+
+
 JOBS: dict[str, Job] = {j.id: j for j in [
     Job("kri_module_feeds", "KRI module feeds", 1 * HOUR, _job_kri_feeds),
     Job("treatment_pre_due_reminders", "Risk treatment pre-due reminders", 1 * DAY, _job_treatment_reminders),
@@ -390,6 +419,10 @@ JOBS: dict[str, Job] = {j.id: j for j in [
     Job("signal_engine_scan", "Signal Engine — cross-module correlation pass", 1 * DAY, _job_signal_engine),
     Job("scorecard_rollup", "EHS Scorecard — monthly indicator rollup", 1 * DAY, _job_scorecard_rollup),
     Job("integration_sync", "Integrations — observation change capture + outbound push (JSL SAS)", 60, _job_integration_sync),
+    Job("vision_pipeline_tick", "SafeOps Vision — candidates close/auto-promote, enrichment, escalation, fleet", 60, _job_vision_pipeline_tick),
+    Job("vision_patrol_tick", "SafeOps Vision — virtual safety walk schedules", 5 * 60, _job_vision_patrol_tick),
+    Job("vision_daily_rollup", "SafeOps Vision — rule performance, auto-promote states, retention", 1 * DAY, _job_vision_daily_rollup),
+    Job("vision_daily_digest", "SafeOps Vision — Daily Brief cards (06:00 plant-local)", 15 * 60, _job_vision_daily_digest),
 ]}
 
 

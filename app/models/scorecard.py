@@ -56,6 +56,8 @@ LEADING_KEYS = (
     "inductionsConducted",
     "leadershipWalksCompletedPct",
     "cultureStageScore",
+    "cameraPpeCompliancePct",
+    "visionReviewMedianHours",
 )
 LAGGING_KEYS = (
     "incidentsTotal",
@@ -105,6 +107,13 @@ class ScorecardPeriod(Base, IdMixin):
     leadershipWalksCompletedPct: Mapped[float | None] = mapped_column(Float)
     cultureStageScore: Mapped[float | None] = mapped_column(Float)
     perceptionScore: Mapped[float | None] = mapped_column(Float)
+    # SafeOps Vision (columns added by safeops_360/prisma/apply-vision-ddl.ts).
+    # NULL = cannot be computed, never 0: no camera coverage hours means no
+    # compliance rate, which is a different fact from a 0% one. Their inputs
+    # (accepted PPE findings, coverage hours, review durations) are kept in
+    # `sources["visionInputs"]` so quarters and all-sites cells re-derive them.
+    cameraPpeCompliancePct: Mapped[float | None] = mapped_column(Float)
+    visionReviewMedianHours: Mapped[float | None] = mapped_column(Float)
 
     # ── Lagging indicators ──────────────────────────────────────────────────
     incidentsTotal: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

@@ -62,6 +62,13 @@ _PRODUCT: list[ModuleDefinition] = [
     # optional cross-reference (spec §6) that degrades to nothing when PTW is not
     # entitled — forcing a customer to buy PTW to lock out a motor would be wrong.
     _m("LOTO", "LOTO — Lockout / Tagout", "Operational Safety"),
+    # SafeOps Vision: CCTV → reviewable observation candidates. Depends on the
+    # observation register it feeds. Mounted UNGATED until a licence that
+    # includes VISION is issued (same situation as LOTO / alerts); the per-plant
+    # VisionPlantSettings.enabled switch (default OFF) plus VISION.* RBAC is the
+    # real gate meanwhile.
+    _m("VISION", "SafeOps Vision — Camera AI Observations", "Operational Safety",
+       depends_on=("OBSERVATION",)),
     # Risk Management
     _m("HIRA", "HIRA — Hazard Risk Register", "Risk Management"),
     _m("EAI", "EAI — Environmental Aspect/Impact", "Risk Management"),

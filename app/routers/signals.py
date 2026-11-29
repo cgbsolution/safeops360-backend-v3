@@ -75,6 +75,8 @@ _MODULE_READ = {
     "TRAINING": "TRAINING.READ",
     "CAMS_AUDIT": "CAMS.READ",
     "ERM": "ERM.READ",
+    # SafeOps Vision camera findings (XVIS-001…006).
+    "VISION": "VISION.READ",
 }
 
 
