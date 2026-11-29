@@ -1,0 +1,104 @@
+{
+  "replay": {
+    "startAt": "2026-01-05T08:00:00Z",
+    "cameraId": "cam-helmet"
+  },
+  "payload": {
+    "schema": 1,
+    "gatewayId": "gw-test",
+    "plantId": "plant-test",
+    "version": 3,
+    "timezone": "Asia/Kolkata",
+    "settings": {
+      "heartbeatSec": 60,
+      "configPollSec": 300,
+      "evidence": {
+        "preSec": 5,
+        "postSec": 5,
+        "maxClipSec": 20,
+        "maxEpisodeSec": 60,
+        "keyframeMaxEdge": 1280
+      },
+      "uplink": {
+        "batchMax": 200,
+        "queueMaxMb": 2048
+      },
+      "privacy": {
+        "faceBlur": true
+      }
+    },
+    "cameras": [
+      {
+        "cameraId": "cam-helmet",
+        "name": "Bay 4 North",
+        "streamRef": "helmet-ref",
+        "sampleFps": 3,
+        "areaId": "area-1",
+        "calibration": null,
+        "fullBodyBlur": false,
+        "zones": [
+          {
+            "zoneId": "z-ppe",
+            "name": "Bay 4 helmet zone",
+            "zoneType": "PPE_REQUIRED",
+            "polygon": [
+              [
+                0.15,
+                0.5
+              ],
+              [
+                0.7,
+                0.5
+              ],
+              [
+                0.7,
+                0.97
+              ],
+              [
+                0.15,
+                0.97
+              ]
+            ],
+            "fullBodyBlur": false
+          }
+        ],
+        "rules": [
+          {
+            "bindingId": "b-helmet",
+            "ruleCode": "PPE_HELMET_MISSING",
+            "zoneId": "z-ppe",
+            "minConfidence": 0.5,
+            "dwellSec": 5,
+            "cooldownSec": 120,
+            "minTrackFrames": 5,
+            "activeSchedule": {
+              "days": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+              ],
+              "windows": [
+                {
+                  "start": "06:00",
+                  "end": "22:00"
+                }
+              ]
+            },
+            "requiredClasses": [
+              "person",
+              "no_helmet"
+            ],
+            "params": {
+              "minFrameRatio": 0.6
+            }
+          }
+        ],
+        "nativeEvents": null
+      }
+    ]
+  }
+}

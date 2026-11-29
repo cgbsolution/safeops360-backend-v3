@@ -1,0 +1,18 @@
+.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.models/
+.data/
+data/
+build/
+**/*.c
+**/*.so
+**/*.pyd
+*.egg-info/
+tests/fixtures/generated/
+bench-results*.json
+# secrets / licences must never enter an image
+**/*.lic
+**/*.key
+**/device.json

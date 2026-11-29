@@ -1,0 +1,24 @@
+# Local virtualenv for the edge agent (never committed)
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Model store: weights are fetched + SHA-256 verified by `edge-agent models fetch`, never committed
+.models/
+*.onnx
+
+# Runtime data (queue, config cache, secrets, spool) when running from the source tree
+.data/
+data/
+
+# Cython build output
+build/
+*.c
+*.so
+*.pyd
+*.egg-info/
+
+# Generated test fixtures (videos + sidecars are rebuilt by tests/fixtures/make_fixtures.py)
+tests/fixtures/generated/
+bench-results*.json

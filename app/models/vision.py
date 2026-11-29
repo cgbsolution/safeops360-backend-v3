@@ -140,6 +140,8 @@ class VisionGateway(Base, IdMixin):
     licenseState: Mapped[str | None] = mapped_column(String)
     tokenHash: Mapped[str | None] = mapped_column(String, unique=True)
     tokenPrefix: Mapped[str | None] = mapped_column(String)      # first 8 chars, for logs only
+    previousTokenHash: Mapped[str | None] = mapped_column(String)  # rotation overlap (device_auth.ROTATION_OVERLAP_SEC)
+    previousTokenExpiresAt: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     enrolmentCodeHash: Mapped[str | None] = mapped_column(String, unique=True)
     enrolmentExpiresAt: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     rotationRequested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

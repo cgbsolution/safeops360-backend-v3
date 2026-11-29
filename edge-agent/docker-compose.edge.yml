@@ -1,0 +1,67 @@
+# SafeOps Vision Edge Agent: one gateway.
+#
+#   (REGISTRY, TAG, IMAGE_VARIANT and EDGE_AGENT_* overrides can go in a .env file next to this one)
+#   docker compose -f docker-compose.edge.yml run --rm edge-agent enrol --api https://<backend> --code VEC-XXXX-XXXX-XXXX
+#   docker compose -f docker-compose.edge.yml run --rm edge-agent streams add --ref bay4-north --url rtsp://user:pass@10.0.0.5:554/...
+#   docker compose -f docker-compose.edge.yml up -d
+#   docker compose -f docker-compose.edge.yml run --rm edge-agent status
+#
+# The agent opens NO inbound ports: it only connects out to the cameras (RTSP/ONVIF) and to the
+# SafeOps360 API (HTTPS).
+#
+# GPU gateways: set IMAGE_VARIANT=cuda and uncomment the `deploy` block (NVIDIA container toolkit).
+# ONVIF WS-Discovery (`discover`) needs multicast on the camera LAN: run it with
+# `--network host` (or set `network_mode: host` below).
+
+name: safeops-edge
+
+services:
+  edge-agent:
+    image: ${REGISTRY:-safeops}/safeops-edge-agent:${TAG:-1.0.0}-${IMAGE_VARIANT:-cpu}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    environment:
+      EDGE_AGENT_LOG_LEVEL: ${EDGE_AGENT_LOG_LEVEL:-INFO}
+      EDGE_AGENT_LICENSE_FILE: /data/license/licence.lic
+      # Optional TLS pinning of the SafeOps360 API certificate (SHA-256 of the leaf, hex):
+      EDGE_AGENT_PIN_SHA256: ${EDGE_AGENT_PIN_SHA256:-}
+      # "pin-only" for an on-prem server with a self-signed certificate (requires the pin):
+      EDGE_AGENT_TLS_VERIFY: ${EDGE_AGENT_TLS_VERIFY:-ca}
+      # Extra CA bundle (mount it under /data/secrets):
+      EDGE_AGENT_CA_FILE: ${EDGE_AGENT_CA_FILE:-}
+      # Force a base model (default: yolox_s on GPU, yolox_tiny on CPU):
+      EDGE_AGENT_BASE_MODEL: ${EDGE_AGENT_BASE_MODEL:-}
+      EDGE_AGENT_CLIP_ENCODERS: ${EDGE_AGENT_CLIP_ENCODERS:-libvpx}
+    volumes:
+      - edge-state:/data                    # health file, licence clock
+      - edge-config:/data/config            # last good config (runs offline on it)
+      - edge-queue:/data/queue              # SQLite store-and-forward queue
+      - edge-spool:/data/spool              # blurred evidence waiting for upload
+      - edge-models:/data/models            # model store (site PPE model, extra weights)
+      - edge-secrets:/data/secrets          # device token, gateway key, encrypted stream table (0600/0700)
+      - ./license:/data/license:ro          # signed offline licence: ./license/licence.lic
+    stop_grace_period: 60s                  # lets open episodes close and the queue flush
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "5"}
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu, video]
+
+volumes:
+  edge-state:
+  edge-config:
+  edge-queue:
+  edge-spool:
+  edge-models:
+  edge-secrets:

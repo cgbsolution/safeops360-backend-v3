@@ -96,7 +96,7 @@ from app.services.vision import settings as vsettings
 
 router = APIRouter(prefix="/api/vision", tags=["vision"])
 
-DEFAULT_EDGE_IMAGE = "safeops/vision-edge:1.0.0"
+DEFAULT_EDGE_IMAGE = "safeops/safeops-edge-agent:1.0.0-cpu"  # edge-agent/scripts/build_image.sh naming
 SNAPSHOT_TTL_SEC = 600
 
 
@@ -456,10 +456,17 @@ def public_api_base(request: Request) -> str:
 
 
 def docker_command(api_base: str, code: str) -> str:
+    """The two commands an installer runs on the gateway box, matching the edge
+    image (edge-agent/docker/Dockerfile.*: ENTRYPOINT = the edge-agent CLI, data
+    volume /data). Step 1 swaps the single-use code for the device token, which
+    stays in the volume; step 2 runs the agent with the site licence mounted.
+    docker-compose.edge.yml is the hardened alternative (read-only rootfs)."""
     image = (os.environ.get("VISION_EDGE_IMAGE") or "").strip() or DEFAULT_EDGE_IMAGE
     return (
-        "docker run -d --name safeops-vision-edge --restart unless-stopped -v vision-data:/data "
-        f"-e VISION_API={api_base} -e VISION_ENROLMENT_CODE={code} {image}"
+        f"docker run --rm -v safeops-edge:/data {image} enrol --api {api_base} --code {code}\n"
+        "docker run -d --name safeops-vision-edge --restart unless-stopped --init -v safeops-edge:/data "
+        "-v /opt/safeops/licence.lic:/data/license/licence.lic:ro "
+        f"-e EDGE_AGENT_LICENSE_FILE=/data/license/licence.lic {image}"
     )
 
 

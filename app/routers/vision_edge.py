@@ -1,7 +1,7 @@
 """Edge-facing SafeOps Vision API (device-token auth). Built by the core workstream; contract in docs/vision/ARCHITECTURE.md §4.
 
   POST /api/vision/edge/enrol                  enrolment code → device token (no token yet)
-  POST /api/vision/edge/rotate                 new device token; the old one dies immediately
+  POST /api/vision/edge/rotate                 new device token; the presenting token stays valid 10 min
   GET  /api/vision/edge/config?have={version}  the published gateway config (or {unchanged})
   POST /api/vision/edge/heartbeat              health in → status, commands, rotateToken out
   POST /api/vision/edge/events                 idempotent batch of detection events (≤ 500)
@@ -95,7 +95,8 @@ async def enrol(body: EnrolIn, request: Request, db: AsyncSession = Depends(get_
 async def rotate(request: Request, gateway: VisionGateway = Depends(current_gateway),
                  db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     _stamp_actor(request, gateway)
-    raw = device_auth.rotate(gateway)
+    presented = request.headers.get("X-Vision-Device-Token")  # header only; current_gateway already validated it
+    raw = device_auth.rotate(gateway, presented_hash=device_auth.hash_secret(presented) if presented else None)
     await audit_log.record_event(
         db, entity_type="VisionGateway", entity_id=gateway.id, action="ROTATE_TOKEN", entity_code=gateway.name,
         plant_id=gateway.plantId, after={"tokenPrefix": gateway.tokenPrefix},

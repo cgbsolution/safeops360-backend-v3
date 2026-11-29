@@ -1,0 +1,89 @@
+{
+  "replay": {
+    "startAt": "2026-01-05T08:00:00Z",
+    "cameraId": "cam-intrusion"
+  },
+  "payload": {
+    "schema": 1,
+    "gatewayId": "gw-test",
+    "plantId": "plant-test",
+    "version": 3,
+    "timezone": "Asia/Kolkata",
+    "settings": {
+      "heartbeatSec": 60,
+      "configPollSec": 300,
+      "evidence": {
+        "preSec": 5,
+        "postSec": 5,
+        "maxClipSec": 20,
+        "maxEpisodeSec": 60,
+        "keyframeMaxEdge": 1280
+      },
+      "uplink": {
+        "batchMax": 200,
+        "queueMaxMb": 2048
+      },
+      "privacy": {
+        "faceBlur": true
+      }
+    },
+    "cameras": [
+      {
+        "cameraId": "cam-intrusion",
+        "name": "Substation gate",
+        "streamRef": "intrusion-ref",
+        "sampleFps": 3,
+        "areaId": "area-1",
+        "calibration": null,
+        "fullBodyBlur": false,
+        "zones": [
+          {
+            "zoneId": "z-restricted",
+            "name": "HV substation",
+            "zoneType": "RESTRICTED",
+            "polygon": [
+              [
+                0.6,
+                0.5
+              ],
+              [
+                0.95,
+                0.5
+              ],
+              [
+                0.95,
+                0.98
+              ],
+              [
+                0.6,
+                0.98
+              ]
+            ],
+            "fullBodyBlur": false
+          }
+        ],
+        "rules": [
+          {
+            "bindingId": "b-intrusion",
+            "ruleCode": "ZONE_INTRUSION",
+            "zoneId": "z-restricted",
+            "minConfidence": 0.5,
+            "dwellSec": 3,
+            "cooldownSec": 300,
+            "minTrackFrames": 3,
+            "activeSchedule": null,
+            "requiredClasses": [
+              "person"
+            ],
+            "params": {
+              "targets": [
+                "person"
+              ]
+            }
+          }
+        ],
+        "nativeEvents": null
+      }
+    ]
+  }
+}

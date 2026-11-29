@@ -1,0 +1,100 @@
+{
+  "replay": {
+    "startAt": "2026-01-05T08:00:00Z",
+    "cameraId": "cam-proximity"
+  },
+  "payload": {
+    "schema": 1,
+    "gatewayId": "gw-test",
+    "plantId": "plant-test",
+    "version": 3,
+    "timezone": "Asia/Kolkata",
+    "settings": {
+      "heartbeatSec": 60,
+      "configPollSec": 300,
+      "evidence": {
+        "preSec": 5,
+        "postSec": 5,
+        "maxClipSec": 20,
+        "maxEpisodeSec": 60,
+        "keyframeMaxEdge": 1280
+      },
+      "uplink": {
+        "batchMax": 200,
+        "queueMaxMb": 2048
+      },
+      "privacy": {
+        "faceBlur": true
+      }
+    },
+    "cameras": [
+      {
+        "cameraId": "cam-proximity",
+        "name": "Warehouse forklift lane",
+        "streamRef": "proximity-ref",
+        "sampleFps": 3,
+        "areaId": "area-1",
+        "calibration": {
+          "p1": {
+            "x": 0.2,
+            "y": 0.8
+          },
+          "p2": {
+            "x": 0.6,
+            "y": 0.8
+          },
+          "distanceM": 8.0
+        },
+        "fullBodyBlur": false,
+        "zones": [
+          {
+            "zoneId": "z-lane",
+            "name": "Forklift lane",
+            "zoneType": "VEHICLE_LANE",
+            "polygon": [
+              [
+                0.0,
+                0.84
+              ],
+              [
+                1.0,
+                0.84
+              ],
+              [
+                1.0,
+                0.99
+              ],
+              [
+                0.0,
+                0.99
+              ]
+            ],
+            "fullBodyBlur": false
+          }
+        ],
+        "rules": [
+          {
+            "bindingId": "b-prox",
+            "ruleCode": "VEHICLE_PERSON_PROXIMITY",
+            "zoneId": "z-lane",
+            "minConfidence": 0.5,
+            "dwellSec": 0.5,
+            "cooldownSec": 60,
+            "minTrackFrames": 2,
+            "activeSchedule": null,
+            "requiredClasses": [
+              "person",
+              "vehicle"
+            ],
+            "params": {
+              "proximityM": 3.0,
+              "proximityPx": 120,
+              "highBelowM": 1.5
+            }
+          }
+        ],
+        "nativeEvents": null
+      }
+    ]
+  }
+}

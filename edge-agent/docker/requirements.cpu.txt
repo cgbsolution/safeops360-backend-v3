@@ -1,0 +1,10 @@
+# Runtime dependencies of the CPU image (exact pins; licences in docs/vision/MODEL_LICENSES.md).
+# PyAV is NOT listed: its wheel bundles a GPL FFmpeg (libx264/libx265). The Dockerfiles build PyAV
+# from source against an LGPL-only FFmpeg instead.
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+onnxruntime==1.32.0
+shapely==2.2.0
+cryptography==50.0.2
+psutil==7.2.2
+tzdata==2026.6

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safeops-edge-agent"
+version = "1.0.0"
+description = "SafeOps Vision Edge Agent: on-site CCTV safety detection with on-device face blur and store-and-forward uplink"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+# Every runtime dependency is permissively licensed; see safeops_360/docs/vision/MODEL_LICENSES.md.
+# NOTE: the PyAV *wheel* bundles a GPL FFmpeg (libx264/libx265). Dev installs may use it, but the
+# shipped image builds PyAV from source against an LGPL-only FFmpeg (docker/Dockerfile.*), and the
+# agent refuses GPL encoders at runtime regardless (edge_agent/evidence.py).
+dependencies = [
+  "numpy>=1.26",
+  "opencv-python-headless>=4.8",
+  "onnxruntime>=1.17",
+  "av>=12",
+  "shapely>=2.0",
+  "cryptography>=42",
+  "psutil>=5.9",
+  "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "Cython>=3.0"]
+gpu = ["onnxruntime-gpu>=1.17"]
+
+[project.scripts]
+edge-agent = "edge_agent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["edge_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "integration: needs downloaded model weights (skipped when absent)",
+]

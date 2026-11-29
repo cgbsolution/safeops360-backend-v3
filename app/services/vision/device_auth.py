@@ -158,6 +158,8 @@ def redeem(gateway: VisionGateway, *, agent_version: str | None, hardware: dict 
     gateway.enrolmentExpiresAt = None
     gateway.tokenHash = hash_secret(raw)
     gateway.tokenPrefix = token_prefix(raw)
+    gateway.previousTokenHash = None  # a re-enrolled box invalidates every older token at once
+    gateway.previousTokenExpiresAt = None
     gateway.enrolledAt = now
     gateway.rotationRequested = False
     gateway.revokedAt = None
@@ -170,10 +172,19 @@ def redeem(gateway: VisionGateway, *, agent_version: str | None, hardware: dict 
     return raw
 
 
-def rotate(gateway: VisionGateway, now: datetime | None = None) -> str:
-    """Replace the token hash; the old token stops working immediately."""
+ROTATION_OVERLAP_SEC = 600
+
+
+def rotate(gateway: VisionGateway, now: datetime | None = None, *, presented_hash: str | None = None) -> str:
+    """Issue a new token. The token that authenticated this call (`presented_hash`,
+    else the current one) stays valid for ROTATION_OVERLAP_SEC, so a gateway whose
+    rotate reply was lost in transit can retry instead of being locked out. A
+    retry presents the OLD token again, so that is the one kept — never the
+    new token the gateway may never have received."""
     now = now or _now()
     raw = generate_device_token()
+    gateway.previousTokenHash = presented_hash or gateway.tokenHash
+    gateway.previousTokenExpiresAt = now + timedelta(seconds=ROTATION_OVERLAP_SEC)
     gateway.tokenHash = hash_secret(raw)
     gateway.tokenPrefix = token_prefix(raw)
     gateway.rotatedAt = now
@@ -185,6 +196,8 @@ def revoke(gateway: VisionGateway, now: datetime | None = None) -> None:
     """Kill every credential the gateway holds (token and any unused code)."""
     now = now or _now()
     gateway.tokenHash = None
+    gateway.previousTokenHash = None
+    gateway.previousTokenExpiresAt = None
     gateway.enrolmentCodeHash = None
     gateway.enrolmentExpiresAt = None
     gateway.rotationRequested = False
@@ -198,6 +211,13 @@ async def _find_by_token_hash(db: AsyncSession, token_hash: str) -> VisionGatewa
         select(VisionGateway).where(VisionGateway.tokenHash == token_hash)
         .where(VisionGateway.tenantId == TENANT_DEFAULT)
     )).scalar_one_or_none()
+
+
+async def _find_by_previous_token_hash(db: AsyncSession, token_hash: str) -> VisionGateway | None:
+    return (await db.execute(
+        select(VisionGateway).where(VisionGateway.previousTokenHash == token_hash)
+        .where(VisionGateway.tenantId == TENANT_DEFAULT)
+    )).scalars().first()
 
 
 async def _find_by_code_hash(db: AsyncSession, code_hash: str) -> VisionGateway | None:
@@ -248,10 +268,20 @@ async def authenticate(db: AsyncSession, raw: str | None) -> VisionGateway:
     """Raw header value → the live gateway, or DeviceAuthError (401, uniform)."""
     if not raw or not raw.startswith(TOKEN_PREFIX) or len(raw) > MAX_TOKEN_LEN:
         raise DeviceAuthError()
-    gateway = await _find_by_token_hash(db, hash_secret(raw))
+    h = hash_secret(raw)
+    gateway = await _find_by_token_hash(db, h)
+    if gateway is None:
+        gateway = await _find_by_previous_token_hash(db, h)
+        if gateway is not None and not previous_token_live(gateway):
+            gateway = None
     if gateway is None or gateway.status == "REVOKED" or gateway.revokedAt is not None or not gateway.tokenHash:
         raise DeviceAuthError()
     return gateway
+
+
+def previous_token_live(gateway: VisionGateway, now: datetime | None = None) -> bool:
+    exp = _aware(gateway.previousTokenExpiresAt)
+    return bool(gateway.previousTokenHash and exp and exp > (now or _now()))
 
 
 async def current_gateway(request: Request, db: AsyncSession = Depends(get_db)) -> VisionGateway:

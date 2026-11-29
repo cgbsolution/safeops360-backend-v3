@@ -1,0 +1,130 @@
+# syntax=docker/dockerfile:1
+# SafeOps Vision Edge Agent - CPU image (protected build).
+#
+#   docker build -f docker/Dockerfile.cpu -t <registry>/safeops-edge-agent:1.0.0-cpu .     (from edge-agent/)
+#   docker build -f docker/Dockerfile.cpu --target test .        (runs the test suite against the compiled modules)
+#   scripts/build_image.sh does both; it never pushes.
+#
+# Stages:
+#   ffmpeg   LGPL-only FFmpeg built from the pinned, SHA-256-checked source tarball: --disable-gpl
+#            --disable-nonfree, libvpx (BSD) for VP8/WebM clips, no libx264/libx265.
+#   build    Python venv; PyAV built FROM SOURCE against that FFmpeg (the PyPI wheel bundles GPL
+#            x264/x265); every edge_agent module compiled with Cython into extension modules;
+#            pinned model weights fetched + SHA-256 verified (BAKE_MODELS=1, the default, so air-gapped
+#            sites need no download; BAKE_MODELS=0 fetches on first start instead).
+#   test     optional: the pytest suite run against the COMPILED modules.
+#   runtime  only: the venv (third-party packages), FFmpeg shared libs, the compiled edge_agent
+#            extension modules, the weights and licence notices. Non-root. HEALTHCHECK. A build-time
+#            gate (docker/check_image.sh) fails the build if any edge_agent .py/.pyc/.c is present,
+#            if any GPL codec library is present, or if PyAV's FFmpeg is a GPL build.
+
+ARG PYTHON_IMAGE=python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+ARG FFMPEG_VERSION=9.0.2
+ARG FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+ARG PYAV_VERSION=19.0.2
+ARG PYAV_SHA256=bebbc52598886480f4d861c575dc2b020785d6c04e1308680ddcc545e1b94c66
+ARG BAKE_MODELS=1
+
+# ------------------------------------------------------------------ 1. LGPL FFmpeg ------------
+FROM ${PYTHON_IMAGE} AS ffmpeg
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential pkg-config nasm curl xz-utils ca-certificates libvpx-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN curl -fsSL -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+    && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
+    && tar -xJf ffmpeg.tar.xz
+WORKDIR /src/ffmpeg-${FFMPEG_VERSION}
+# Minimal, LGPL-only feature set: decode camera codecs (H.264/H.265/MJPEG/MPEG-4/VP8/VP9) from
+# RTSP/RTP or files; encode VP8/VP9 (libvpx) into WebM for evidence clips.
+RUN ./configure --prefix=/opt/ffmpeg --enable-shared --disable-static \
+        --disable-gpl --disable-nonfree --disable-programs --disable-doc --disable-debug \
+        --disable-everything --disable-autodetect --enable-pthreads --enable-pic --enable-libvpx \
+        --enable-decoder=h264,hevc,mjpeg,mpeg4,vp8,vp9,libvpx_vp8,libvpx_vp9,rawvideo \
+        --enable-encoder=libvpx_vp8,libvpx_vp9,mjpeg,rawvideo \
+        --enable-parser=h264,hevc,mjpeg,mpeg4video,vp8,vp9 \
+        --enable-demuxer=rtsp,rtp,sdp,mov,matroska,h264,hevc,mjpeg,mpegts,avi,flv,rawvideo \
+        --enable-muxer=webm,matroska,mp4,mov,rawvideo \
+        --enable-protocol=file,pipe,rtp,tcp,udp,http,httpproxy \
+        --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe,vp9_superframe_split \
+        --enable-filter=buffer,buffersink,format,scale,null,abuffer,abuffersink,aformat,anull,aresample \
+        --enable-swscale --enable-swresample --enable-avfilter --enable-avdevice \
+    && ! grep -q "CONFIG_GPL 1" config.h && ! grep -q "CONFIG_NONFREE 1" config.h \
+    && make -j"$(nproc)" && make install
+
+# ------------------------------------------------------------------ 2. build -------------------
+FROM ${PYTHON_IMAGE} AS build
+ARG PYAV_VERSION
+ARG PYAV_SHA256
+ARG BAKE_MODELS
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential pkg-config curl ca-certificates libvpx-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig LD_LIBRARY_PATH=/opt/ffmpeg/lib \
+    PATH=/opt/venv/bin:$PATH PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+RUN python -m venv /opt/venv
+COPY docker/requirements.cpu.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt \
+    && pip install --no-cache-dir "cython>=3.3,<4" "setuptools>=78" wheel
+# PyAV from the pinned sdist (hash-checked), linked against /opt/ffmpeg (LGPL)
+RUN curl -fsSL -o /tmp/av.tar.gz "https://files.pythonhosted.org/packages/source/a/av/av-${PYAV_VERSION}.tar.gz" \
+    && echo "${PYAV_SHA256}  /tmp/av.tar.gz" | sha256sum -c - \
+    && pip install --no-cache-dir --no-build-isolation --no-binary av /tmp/av.tar.gz \
+    && python -c "import av; assert 'libx264' not in av.codecs_available; print('PyAV', av.__version__, 'OK')"
+WORKDIR /src
+COPY setup_protect.py ./
+COPY edge_agent ./edge_agent
+# compile every module (package __init__ files included) into /opt/app; sources stay in this stage
+RUN python setup_protect.py build_ext --build-lib /opt/app -j"$(nproc)" \
+    && find /opt/app -type f ! -name '*.so' -delete \
+    && find /opt/app -name '*.so' -exec strip --strip-unneeded {} + \
+    && echo "compiled modules: $(find /opt/app -name '*.so' | wc -l)"
+RUN mkdir -p /opt/edge-agent/models \
+    && if [ "$BAKE_MODELS" = "1" ]; then PYTHONPATH=/src python -m edge_agent.models.fetch --dir /opt/edge-agent/models; fi \
+    && chmod -R a+rX,go-w /opt/edge-agent/models
+RUN pip uninstall -y cython wheel >/dev/null
+
+# ------------------------------------------------------------------ 3. test (optional) ---------
+FROM build AS test
+RUN pip install --no-cache-dir pytest
+COPY tests /t/tests
+# test-only FixtureDetector: copied next to the compiled package for the tests, never shipped
+RUN mkdir -p /opt/app-test && cp -r /opt/app/edge_agent /opt/app-test/ && cp -r /src/edge_agent/testing /opt/app-test/edge_agent/
+WORKDIR /t
+ENV PYTHONPATH=/opt/app-test EDGE_AGENT_MODEL_DIR=/opt/edge-agent/models EDGE_AGENT_BAKED_MODEL_DIR=/nonexistent
+RUN python -c "import edge_agent.rules as r; assert r.__file__.endswith('.so'), r.__file__; print('testing compiled', r.__file__)" \
+    && python -m pytest -q -p no:cacheprovider -o addopts="" tests
+
+# ------------------------------------------------------------------ 4. runtime -----------------
+FROM ${PYTHON_IMAGE} AS runtime
+LABEL org.opencontainers.image.title="safeops-edge-agent" \
+      org.opencontainers.image.description="SafeOps Vision Edge Agent (CPU)" \
+      org.opencontainers.image.version="1.0.0"
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+         $(apt-cache search --names-only '^libvpx[0-9]+$' | cut -d' ' -f1) \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/venv /opt/venv
+COPY --from=ffmpeg /opt/ffmpeg/lib /opt/ffmpeg/lib
+COPY --from=build /opt/app /opt/app
+COPY --from=build /opt/edge-agent/models /opt/edge-agent/models
+COPY docker/THIRD_PARTY_NOTICES.md /opt/edge-agent/licenses/THIRD_PARTY_NOTICES.md
+ENV PATH=/opt/venv/bin:$PATH LD_LIBRARY_PATH=/opt/ffmpeg/lib PYTHONPATH=/opt/app \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    EDGE_AGENT_DATA_DIR=/data EDGE_AGENT_BAKED_MODEL_DIR=/opt/edge-agent/models \
+    EDGE_AGENT_CLIP_ENCODERS=libvpx
+RUN rm -f /opt/ffmpeg/lib/*.a && rm -rf /opt/ffmpeg/lib/pkgconfig \
+    && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin edge \
+    && mkdir -p /data/config /data/queue /data/models /data/spool /data/secrets /data/license /data/state \
+    && chown -R 10001:10001 /data && chmod 700 /data/secrets
+RUN --mount=type=bind,source=docker/check_image.sh,target=/tmp/check_image.sh sh /tmp/check_image.sh /opt/app
+USER 10001
+VOLUME ["/data"]
+HEALTHCHECK --interval=60s --timeout=15s --start-period=120s --retries=3 \
+    CMD ["python", "-c", "import sys; from edge_agent.cli import main; sys.exit(main(['healthcheck']))"]
+# No source launcher: the entry point is a one-line import of the compiled CLI.
+ENTRYPOINT ["python", "-c", "import sys; from edge_agent.cli import main; sys.exit(main())"]
+CMD ["run"]

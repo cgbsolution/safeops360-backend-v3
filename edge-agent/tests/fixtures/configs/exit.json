@@ -1,0 +1,87 @@
+{
+  "replay": {
+    "startAt": "2026-01-05T08:00:00Z",
+    "cameraId": "cam-exit"
+  },
+  "payload": {
+    "schema": 1,
+    "gatewayId": "gw-test",
+    "plantId": "plant-test",
+    "version": 3,
+    "timezone": "Asia/Kolkata",
+    "settings": {
+      "heartbeatSec": 60,
+      "configPollSec": 300,
+      "evidence": {
+        "preSec": 5,
+        "postSec": 5,
+        "maxClipSec": 20,
+        "maxEpisodeSec": 60,
+        "keyframeMaxEdge": 1280
+      },
+      "uplink": {
+        "batchMax": 200,
+        "queueMaxMb": 2048
+      },
+      "privacy": {
+        "faceBlur": true
+      }
+    },
+    "cameras": [
+      {
+        "cameraId": "cam-exit",
+        "name": "Emergency exit E2",
+        "streamRef": "exit-ref",
+        "sampleFps": 3,
+        "areaId": "area-1",
+        "calibration": null,
+        "fullBodyBlur": false,
+        "zones": [
+          {
+            "zoneId": "z-exit",
+            "name": "Exit E2 keep clear",
+            "zoneType": "EXIT_KEEP_CLEAR",
+            "polygon": [
+              [
+                0.68,
+                0.6
+              ],
+              [
+                0.92,
+                0.6
+              ],
+              [
+                0.92,
+                0.95
+              ],
+              [
+                0.68,
+                0.95
+              ]
+            ],
+            "fullBodyBlur": false
+          }
+        ],
+        "rules": [
+          {
+            "bindingId": "b-exit",
+            "ruleCode": "EXIT_BLOCKED",
+            "zoneId": "z-exit",
+            "minConfidence": 0.4,
+            "dwellSec": 20,
+            "cooldownSec": 1800,
+            "minTrackFrames": 10,
+            "activeSchedule": null,
+            "requiredClasses": [
+              "object"
+            ],
+            "params": {
+              "overlapPct": 0.2
+            }
+          }
+        ],
+        "nativeEvents": null
+      }
+    ]
+  }
+}

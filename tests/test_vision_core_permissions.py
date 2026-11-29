@@ -156,10 +156,13 @@ def test_create_gateway_returns_code_once_and_docker_command(monkeypatch):
     assert da.normalise_code(code) == code
     gw = db.added[0]
     assert gw.enrolmentCodeHash == da.hash_secret(code) and code not in str(gw.__dict__)
-    assert out["dockerCommand"] == (
-        "docker run -d --name safeops-vision-edge --restart unless-stopped -v vision-data:/data "
-        f"-e VISION_API=https://api.example.test -e VISION_ENROLMENT_CODE={code} "
-        "registry.example.test/safeops/vision-edge:1.2.3")
+    enrol, run = out["dockerCommand"].split("\n")
+    assert enrol == ("docker run --rm -v safeops-edge:/data registry.example.test/safeops/vision-edge:1.2.3 "
+                     f"enrol --api https://api.example.test --code {code}")
+    assert run.startswith("docker run -d --name safeops-vision-edge --restart unless-stopped --init "
+                          "-v safeops-edge:/data ")
+    assert run.endswith(" registry.example.test/safeops/vision-edge:1.2.3")
+    assert "EDGE_AGENT_LICENSE_FILE=/data/license/licence.lic" in run and code not in run
     assert out["gateway"]["status"] == "PENDING_ENROLMENT" and out["gateway"]["enrolmentPending"]
     assert audit.events[0]["action"] == "CREATE"
 
