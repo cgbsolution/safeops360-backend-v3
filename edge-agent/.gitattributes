@@ -1,0 +1,6 @@
+# The edge image is built on Linux: shell scripts and Dockerfiles must keep LF
+# line endings even on a Windows checkout (CRLF breaks `bash` in the build).
+*.sh text eol=lf
+Dockerfile* text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf
