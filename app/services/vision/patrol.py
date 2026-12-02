@@ -146,6 +146,131 @@ async def gateway_request(db: Any, camera: VisionCamera, *, now: datetime | None
     return run, cmd
 
 
+VIDEO_FRAMES_PER_HOUR = 30   # per plant: 10 videos of 3 frames
+MAX_VIDEO_FRAMES = 5
+VIDEO_BLUR_SUFFIX = "-browser"  # blurModelVersion of frames blurred in the uploader's browser
+
+
+class VideoFrameRejected(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+def check_video_frame(data: bytes) -> tuple[int, int]:
+    """A frame from the portal's video upload: a real JPEG within the image cap. Returns (width, height)."""
+    from io import BytesIO  # noqa: PLC0415
+
+    from PIL import Image, UnidentifiedImageError  # noqa: PLC0415
+
+    from app.services.vision.evidence import LIMITS  # noqa: PLC0415
+
+    if not data:
+        raise VideoFrameRejected(422, "A frame is empty.")
+    if len(data) > LIMITS["image"]:
+        raise VideoFrameRejected(413, f"A frame is larger than {LIMITS['image'] // (1024 * 1024)} MB.")
+    try:
+        with Image.open(BytesIO(data)) as im:
+            fmt, size = im.format, im.size
+            im.verify()
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+        raise VideoFrameRejected(415, "A frame is not a valid JPEG image.") from None
+    if fmt != "JPEG":
+        raise VideoFrameRejected(415, "Frames must be JPEG images.")
+    if min(size) < 64 or max(size) > 4096:
+        raise VideoFrameRejected(422, "A frame must be between 64 and 4096 pixels on each side.")
+    return size
+
+
+async def video_frames(db: Any, camera: VisionCamera, *, user_id: str, frames: list[tuple[bytes, float]],
+                       clip_name: str, blur_version: str, recorded_at: datetime | None = None,
+                       now: datetime | None = None) -> list[VisionPatrolRun]:
+    """Portal "Analyse a video": frames picked from a recorded video and face-blurred in the uploader's
+    browser (before upload, the same promise as a gateway). Each frame becomes a FRAME_RECEIVED MANUAL
+    run with no command, read by `process_runs` on the next tick exactly like a safety-walk frame.
+    Raises ValueError (409: patrol cannot run), TooManyReads (429) or VideoFrameRejected."""
+    import hashlib  # noqa: PLC0415
+
+    from sqlalchemy import func  # noqa: PLC0415
+
+    from app.models._base import gen_id  # noqa: PLC0415
+    from app.models.vision import TENANT_DEFAULT, VisionEvidence  # noqa: PLC0415
+    from app.services import storage  # noqa: PLC0415
+    from app.services.vision import settings as vsettings  # noqa: PLC0415
+    from app.services.vision.evidence import storage_path  # noqa: PLC0415
+
+    now = as_utc(now) or datetime.now(timezone.utc)
+    eff = await vsettings.for_plant(db, camera.plantId)
+    why = disabled_reason(eff, vsettings.is_airgapped())
+    if not why and not getattr(eff, "enabled", True):
+        why = "SafeOps Vision is not enabled for this plant."
+    if not why and not camera.active:
+        why = "This camera is disabled."
+    if why:
+        raise ValueError(why)
+    if not frames:
+        raise VideoFrameRejected(422, "Send at least one frame.")
+    if len(frames) > MAX_VIDEO_FRAMES:
+        raise VideoFrameRejected(422, f"Send at most {MAX_VIDEO_FRAMES} frames per video.")
+    if not blur_version.strip():
+        raise VideoFrameRejected(422, "Frames must be face-blurred before upload (blur model version missing).")
+    base = as_utc(recorded_at) or now
+    if base > now + timedelta(minutes=5) or base < now - timedelta(days=30):
+        raise VideoFrameRejected(422, "The recording time must be within the last 30 days.")
+    sizes = [check_video_frame(data) for data, _ in frames]
+
+    used = (await db.execute(
+        select(func.count()).select_from(VisionPatrolRun)
+        .where(VisionPatrolRun.plantId == camera.plantId)
+        .where(VisionPatrolRun.trigger == "MANUAL")
+        .where(VisionPatrolRun.commandId.is_(None))
+        .where(VisionPatrolRun.requestedById.is_not(None))
+        .where(VisionPatrolRun.requestedAt >= now - timedelta(hours=1))
+    )).scalar() or 0
+    if used + len(frames) > VIDEO_FRAMES_PER_HOUR:
+        left = max(0, VIDEO_FRAMES_PER_HOUR - used)
+        raise TooManyReads(f"This plant can send {VIDEO_FRAMES_PER_HOUR} video frames an hour for reading "
+                           f"and has {left} left. Try again later" + (f" or send {left} frame(s)." if left else "."))
+    if not storage.is_storage_configured():
+        raise VideoFrameRejected(503, "Evidence storage is not configured on this server.")
+
+    version = blur_version.strip()[:60] + VIDEO_BLUR_SUFFIX
+    name = (clip_name or "video").strip()[:120] or "video"
+    runs: list[VisionPatrolRun] = []
+    paths: list[str] = []
+    try:
+        for (data, at), (w, h) in zip(frames, sizes):
+            at = max(0.0, min(float(at), 24 * 3600.0))
+            captured = base + timedelta(seconds=at)
+            eid = gen_id()
+            path = storage_path(camera.plantId, camera.id, eid, "KEYFRAME", "jpg", captured)
+            await asyncio.to_thread(storage.upload_object, path, data, "image/jpeg")
+            paths.append(path)
+            run = VisionPatrolRun(
+                id=gen_id(), tenantId=TENANT_DEFAULT, plantId=camera.plantId, scheduleId=None, cameraId=camera.id,
+                trigger="MANUAL", status="FRAME_RECEIVED", commandId=None, frameEvidenceId=eid,
+                enrichmentJson={"video": {"name": name, "at": round(at, 1)}}, findingsCount=0, candidateIds=[],
+                requestedById=user_id, requestedAt=now,
+            )
+            db.add(run)
+            db.add(VisionEvidence(
+                id=eid, tenantId=TENANT_DEFAULT, plantId=camera.plantId, cameraId=camera.id, eventId=None,
+                candidateId=None, patrolRunId=run.id, commandId=None, kind="KEYFRAME", storagePath=path,
+                mimeType="image/jpeg", sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), width=w, height=h,
+                confidence=None, blurApplied=True, blurModelVersion=version, capturedAt=captured,
+            ))
+            runs.append(run)
+        await db.flush()
+    except Exception:
+        for p in paths:  # no orphan blobs when a later frame or the rows fail
+            try:
+                await asyncio.to_thread(storage.delete_storage_object, p)
+            except Exception as e:  # noqa: BLE001
+                log.warning("vision video upload: orphan blob %s not removed: %s", p, e)
+        raise
+    return runs
+
+
 async def run_now(db: Any, camera: VisionCamera, *, user_id: str, now: datetime | None = None) -> VisionPatrolRun:
     """Manual run. Raises ValueError(explanation) — the router's 409 — when patrol is disabled."""
     from app.services.vision import settings as vsettings  # noqa: PLC0415
@@ -279,7 +404,7 @@ async def process_runs(db: Any, now: datetime | None = None) -> dict[str, Any]:
             ids.append(cand.id)
         if ids:
             ev.candidateId = ids[0]
-        run.enrichmentJson = {"summary": result.get("summary"), "findings": len(ids)}
+        run.enrichmentJson = {**(run.enrichmentJson or {}), "summary": result.get("summary"), "findings": len(ids)}
         run.findingsCount, run.candidateIds = len(ids), ids
         run.status, run.completedAt = "DONE", now
         done += 1
@@ -288,5 +413,6 @@ async def process_runs(db: Any, now: datetime | None = None) -> dict[str, Any]:
     return {"runs": len(runs), "done": done, "failed": failed, "findings": findings}
 
 
-__all__ = ["GATEWAY_READS_PER_HOUR", "TooManyReads", "disabled_reason", "gateway_request", "next_run_at", "on_frame",
-           "parse_hhmm", "process_runs", "request_frame", "run_now", "tick"]
+__all__ = ["GATEWAY_READS_PER_HOUR", "MAX_VIDEO_FRAMES", "TooManyReads", "VIDEO_FRAMES_PER_HOUR", "VideoFrameRejected",
+           "check_video_frame", "disabled_reason", "gateway_request", "next_run_at", "on_frame", "parse_hhmm",
+           "process_runs", "request_frame", "run_now", "tick", "video_frames"]

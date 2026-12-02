@@ -16,7 +16,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from sqlalchemy import and_, case, func, or_, select
 
 from app.core.db import get_db
@@ -543,6 +543,8 @@ def _run_out(r: VisionPatrolRun, cams: dict[str, str] | None = None,
             "trigger": r.trigger, "status": r.status, "frameEvidenceId": r.frameEvidenceId,
             "findingsCount": r.findingsCount, "candidateIds": list(r.candidateIds or []),
             "summary": (r.enrichmentJson or {}).get("summary"), "error": r.error,
+            "videoName": ((r.enrichmentJson or {}).get("video") or {}).get("name"),
+            "videoAt": ((r.enrichmentJson or {}).get("video") or {}).get("at"),
             "requestedAt": _iso(r.requestedAt), "completedAt": _iso(r.completedAt)}
 
 
@@ -681,6 +683,56 @@ async def patrol_run_now(camera_id: str, user: User = Depends(get_current_user),
         raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
     await db.commit()
     return _run_out(run)
+
+
+@router.post("/cameras/{camera_id}/video-frames")
+async def analyse_video_frames(camera_id: str, frames: list[UploadFile] = File(...),
+                               offsets: str = Form(...), clipName: str = Form(default="video"),
+                               blurModelVersion: str = Form(default=""), facesBlurred: str = Form(default=""),
+                               recordedAt: str | None = Form(default=None),
+                               user: User = Depends(get_current_user), db: Any = Depends(get_db)) -> dict:
+    """"Analyse a video": frames the uploader's browser picked from a recorded video and face-blurred
+    before sending. Each frame is read on the virtual safety walk; findings land in the Review Queue.
+    Open to safety-walk managers and to reviewers (the people who film on site)."""
+    from app.services.vision import patrol  # noqa: PLC0415
+    from app.services.vision.evidence import LIMITS  # noqa: PLC0415
+
+    cam = await db.get(VisionCamera, camera_id)
+    if cam is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found")
+    if not (await access.allowed(db, user.id, access.PATROL_MANAGE, cam.plantId)
+            or await access.allowed(db, user.id, access.REVIEW, cam.plantId)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            "You need VISION.REVIEW or VISION_PATROL.MANAGE at this plant to analyse a video.")
+    if facesBlurred.strip().lower() != "true" or not blurModelVersion.strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "Frames must be face-blurred on this computer before upload.")
+    try:
+        times = [float(x) for x in json.loads(offsets)]
+    except (ValueError, TypeError):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "offsets must be a JSON list of seconds") from None
+    if len(times) != len(frames):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Give one offset per frame.")
+    if len(frames) > patrol.MAX_VIDEO_FRAMES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"Send at most {patrol.MAX_VIDEO_FRAMES} frames per video.")
+    data = []
+    for f, t in zip(frames, times):
+        if (f.content_type or "").split(";")[0].strip().lower() != "image/jpeg":
+            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Frames must be JPEG images.")
+        data.append((await f.read(LIMITS["image"] + 1), t))
+    try:
+        runs = await patrol.video_frames(db, cam, user_id=user.id, frames=data, clip_name=clipName,
+                                         blur_version=blurModelVersion,
+                                         recorded_at=_parse_dt(recordedAt, "recordedAt") if recordedAt else None)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
+    except patrol.TooManyReads as e:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(e)) from None
+    except patrol.VideoFrameRejected as e:
+        raise HTTPException(e.status, e.detail) from None
+    await db.commit()
+    return {"runs": [_run_out(r, {cam.id: cam.name}) for r in runs], "framesPerHour": patrol.VIDEO_FRAMES_PER_HOUR}
 
 
 # ── analytics ────────────────────────────────────────────────────────────────
