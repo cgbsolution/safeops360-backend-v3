@@ -7,6 +7,9 @@
   POST /api/vision/edge/events                 idempotent batch of detection events (≤ 500)
   POST /api/vision/edge/evidence               multipart meta + file; blur-checked before any write
   POST /api/vision/edge/commands/{id}/result   SNAPSHOT / PATROL_FRAME outcome
+  POST /api/vision/edge/patrol-frames          the gateway asks for one of its frames to be read on the
+                                               virtual safety walk (e.g. a recorded clip analysed on site)
+  GET  /api/vision/edge/patrol-frames/{id}     that read's status and the Review Queue items it raised
 
 Every route but /enrol depends on `device_auth.current_gateway`, which reads
 the `X-Vision-Device-Token` HEADER only and looks the hash up on every request
@@ -36,16 +39,18 @@ from app.models._base import gen_id
 from app.models.vision import (
     TENANT_DEFAULT,
     VisionCamera,
+    VisionCandidate,
     VisionDetectionEvent,
     VisionEvidence,
     VisionGateway,
     VisionGatewayCommand,
+    VisionPatrolRun,
     VisionRuleDef,
     VisionZone,
 )
-from app.schemas.vision import CommandResultIn, EdgeEventIn, EnrolIn, EventsIn, HeartbeatIn
+from app.schemas.vision import CommandResultIn, EdgeEventIn, EnrolIn, EventsIn, HeartbeatIn, PatrolFrameIn
 from app.services import audit_log
-from app.services.vision import config_publish, device_auth, fleet, hooks
+from app.services.vision import config_publish, device_auth, fleet, hooks, patrol
 from app.services.vision import evidence as evidence_svc
 from app.services.vision import settings as vsettings
 from app.services.vision.device_auth import current_gateway
@@ -344,4 +349,51 @@ async def command_result(command_id: str, body: CommandResultIn, request: Reques
     return {"id": cmd.id, "status": cmd.status, "duplicate": False}
 
 
-__all__ = ["router", "classify_events", "settle_results", "REASONS", "MAX_BATCH"]
+# ── gateway-requested safety-walk reads ──────────────────────────────────────
+@router.post("/patrol-frames")
+async def patrol_frame_request(body: PatrolFrameIn, request: Request, gateway: VisionGateway = Depends(current_gateway),
+                               db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Ask for one of this gateway's frames to be read on the virtual safety walk. Answer {patrolRunId,
+    commandId}; then upload the blurred frame to /evidence (meta.commandId, kind SNAPSHOT) and post
+    /commands/{commandId}/result, as for a portal Run now. 409 says why patrol cannot run; 429 past the
+    hourly cap."""
+    _stamp_actor(request, gateway)
+    cam = await db.get(VisionCamera, body.cameraId)
+    if cam is None or cam.gatewayId != gateway.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No camera with this id on this gateway")
+    try:
+        run, cmd = await patrol.gateway_request(db, cam, now=_now())
+    except patrol.TooManyReads as e:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(e)) from None
+    except ValueError as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
+    await db.commit()
+    return {"patrolRunId": run.id, "commandId": cmd.id,
+            "expiresAt": cmd.expiresAt.isoformat() if cmd.expiresAt else None}
+
+
+@router.get("/patrol-frames/{run_id}")
+async def patrol_frame_status(run_id: str, gateway: VisionGateway = Depends(current_gateway),
+                              db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Where a read of this gateway's frame is (REQUESTED → FRAME_RECEIVED → ENRICHING → DONE, or
+    FAILED / SKIPPED with the reason), with the Review Queue items it raised. Only for this gateway."""
+    run = await db.get(VisionPatrolRun, run_id)
+    cam = await db.get(VisionCamera, run.cameraId) if run is not None else None
+    if run is None or cam is None or cam.gatewayId != gateway.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No safety-walk read with this id for this gateway")
+    found: list[VisionCandidate] = []
+    if run.candidateIds:
+        rows = (await db.execute(
+            select(VisionCandidate).where(VisionCandidate.id.in_(list(run.candidateIds)))
+        )).scalars().all()
+        order = {cid: i for i, cid in enumerate(run.candidateIds)}
+        found = sorted(rows, key=lambda c: order.get(c.id, len(order)))
+    return {
+        "id": run.id, "status": run.status, "error": run.error, "findingsCount": run.findingsCount,
+        "summary": (run.enrichmentJson or {}).get("summary"),
+        "findings": [{"number": c.number, "severity": c.severity, "title": (c.draftObservationJson or {}).get("title")}
+                     for c in found],
+    }
+
+
+__all__ =["router", "classify_events", "settle_results", "REASONS", "MAX_BATCH"]

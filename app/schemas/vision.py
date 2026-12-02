@@ -175,6 +175,11 @@ class CommandResultIn(_Edge):
     error: str | None = Field(None, max_length=1000)
 
 
+class PatrolFrameIn(_Edge):
+    """A gateway asks for one of its own frames to be read on the virtual safety walk."""
+    cameraId: str = Field(..., min_length=1, max_length=64)
+
+
 # ── admin: settings ──────────────────────────────────────────────────────────
 PRIVACY_FIELDS = (
     "retentionDaysAccepted", "retentionDaysRejected", "retentionDaysRawEvents",

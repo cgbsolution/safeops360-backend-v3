@@ -227,6 +227,8 @@ EDGE = [
     ("POST", "/api/vision/edge/events", {"events": []}),
     ("POST", "/api/vision/edge/evidence", "multipart"),
     ("POST", "/api/vision/edge/commands/CMD1/result", {"status": "DONE", "evidenceId": "EV1"}),
+    ("POST", "/api/vision/edge/patrol-frames", {"cameraId": "C1"}),
+    ("GET", "/api/vision/edge/patrol-frames/RUN1", None),
 ]
 
 

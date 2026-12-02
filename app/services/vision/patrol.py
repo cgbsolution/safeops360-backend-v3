@@ -80,18 +80,70 @@ async def _fleet() -> Any:
     return fleet
 
 
-async def request_frame(db: Any, camera: VisionCamera, *, trigger: str, schedule_id: str | None,
-                        requested_by: str | None, now: datetime) -> VisionPatrolRun:
+async def _enqueue(db: Any, camera: VisionCamera, *, trigger: str, schedule_id: str | None,
+                   requested_by: str | None, now: datetime, payload: dict[str, Any] | None = None) -> tuple[VisionPatrolRun, Any]:
     run = VisionPatrolRun(plantId=camera.plantId, scheduleId=schedule_id, cameraId=camera.id, trigger=trigger,
                           status="REQUESTED", requestedById=requested_by, requestedAt=now, candidateIds=[])
     db.add(run)
     await db.flush()
     fleet = await _fleet()
     cmd = await fleet.enqueue_command(db, gateway_id=camera.gatewayId, camera_id=camera.id, kind="PATROL_FRAME",
-                                      payload={"patrolRunId": run.id}, requested_by=requested_by,
+                                      payload={"patrolRunId": run.id, **(payload or {})}, requested_by=requested_by,
                                       patrol_run_id=run.id)
     run.commandId = cmd.id
+    return run, cmd
+
+
+async def request_frame(db: Any, camera: VisionCamera, *, trigger: str, schedule_id: str | None,
+                        requested_by: str | None, now: datetime) -> VisionPatrolRun:
+    run, _cmd = await _enqueue(db, camera, trigger=trigger, schedule_id=schedule_id, requested_by=requested_by, now=now)
     return run
+
+
+# Cost guard for reads a gateway asks for itself (frames of recorded clips): about 10 clips an hour.
+GATEWAY_READS_PER_HOUR = 30
+
+
+class TooManyReads(Exception):
+    """The gateway asked for more reads in the last hour than GATEWAY_READS_PER_HOUR."""
+
+
+async def gateway_request(db: Any, camera: VisionCamera, *, now: datetime | None = None) -> tuple[VisionPatrolRun, Any]:
+    """The camera's own gateway asks for one of its frames to be read on the virtual safety walk — for
+    example a frame of a recorded clip it analysed on site. The same MANUAL run as a portal Run now
+    (requestedById empty: no person asked), but the PATROL_FRAME command goes straight back to the
+    gateway (DELIVERED, never re-sent on a heartbeat). The gateway then uploads the blurred frame with
+    that commandId (/evidence) and posts the result (/commands/{id}/result) exactly as for Run now.
+
+    Raises ValueError(explanation) when patrol cannot run for the camera, TooManyReads past the hourly cap."""
+    from sqlalchemy import func  # noqa: PLC0415
+
+    from app.services.vision import settings as vsettings  # noqa: PLC0415
+
+    now = as_utc(now) or datetime.now(timezone.utc)
+    eff = await vsettings.for_plant(db, camera.plantId)
+    why = disabled_reason(eff, vsettings.is_airgapped())
+    if not eff.enabled:
+        why = why or "SafeOps Vision is not enabled for this plant."
+    if not camera.active:
+        why = why or "This camera is disabled."
+    if why:
+        raise ValueError(why)
+    recent = await db.scalar(
+        select(func.count()).select_from(VisionPatrolRun)
+        .join(VisionCamera, VisionCamera.id == VisionPatrolRun.cameraId)
+        .where(VisionCamera.gatewayId == camera.gatewayId)
+        .where(VisionPatrolRun.trigger == "MANUAL")
+        .where(VisionPatrolRun.requestedById.is_(None))
+        .where(VisionPatrolRun.requestedAt >= now - timedelta(hours=1))
+    )
+    if int(recent or 0) >= GATEWAY_READS_PER_HOUR:
+        raise TooManyReads(f"This gateway already asked for {GATEWAY_READS_PER_HOUR} frame reads in the last hour. "
+                           "Try again later.")
+    run, cmd = await _enqueue(db, camera, trigger="MANUAL", schedule_id=None, requested_by=None, now=now,
+                              payload={"requestedBy": "gateway"})
+    cmd.status, cmd.deliveredAt = "DELIVERED", now
+    return run, cmd
 
 
 async def run_now(db: Any, camera: VisionCamera, *, user_id: str, now: datetime | None = None) -> VisionPatrolRun:
@@ -236,4 +288,5 @@ async def process_runs(db: Any, now: datetime | None = None) -> dict[str, Any]:
     return {"runs": len(runs), "done": done, "failed": failed, "findings": findings}
 
 
-__all__ = ["disabled_reason", "next_run_at", "on_frame", "parse_hhmm", "process_runs", "request_frame", "run_now", "tick"]
+__all__ = ["GATEWAY_READS_PER_HOUR", "TooManyReads", "disabled_reason", "gateway_request", "next_run_at", "on_frame",
+           "parse_hhmm", "process_runs", "request_frame", "run_now", "tick"]
