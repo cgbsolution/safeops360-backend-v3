@@ -1,7 +1,9 @@
 """Plant permit formats (JSL Hisar "Common Work Permit", IS 17893:2023).
 
+  GET  /api/ptw/formats/plants               plant id → format, for plants that have one (PTW.READ)
   GET  /api/ptw/formats/for-plant?plantId=   which format the plant uses + the
                                              whole form definition + set-up state (PTW.READ)
+  POST /api/ptw/formats/jsl/check            the form's rules on a draft; writes nothing (PTW.CREATE)
   POST /api/ptw/formats/jsl/permits          create the permit in the tool (PTW.CREATE)
   POST /api/ptw/formats/jsl/scan             photos / PDF of a filled paper permit →
                                              review payload; writes nothing (PTW.CREATE)
@@ -66,6 +68,23 @@ async def format_for_plant(
     return {"format": code, "definition": module.definition(), "readiness": await fmt.readiness(db)}
 
 
+@router.get("/formats/plants")
+async def format_plants(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Plant id → format code, for every plant that uses a format. Lets the
+    standard wizard hand over when a format plant is picked."""
+    from sqlalchemy import select  # noqa: PLC0415
+
+    from app.models.plant import Plant  # noqa: PLC0415
+    from app.services.ptw_formats import format_for_plant_code  # noqa: PLC0415
+
+    await _require(db, user, READ)
+    rows = (await db.execute(select(Plant.id, Plant.code))).all()
+    return {"plants": {pid: f for pid, code in rows if (f := format_for_plant_code(code))}}
+
+
 # ── create in the tool ─────────────────────────────────────────────────────
 class _Body(BaseModel):
     """The form is validated by jsl_cwp.clean_record / check_record, which
@@ -73,6 +92,31 @@ class _Body(BaseModel):
 
     model_config = {"extra": "allow"}
     plantId: str = Field(min_length=1, max_length=64)
+
+
+class _CheckIn(BaseModel):
+    record: dict[str, Any] | None = None
+    validFrom: str | None = Field(None, max_length=40)
+    validTo: str | None = Field(None, max_length=40)
+    location: str | None = Field(None, max_length=400)
+    workDescription: str | None = Field(None, max_length=4000)
+
+
+@router.post("/formats/jsl/check")
+async def check_jsl_permit(
+    body: _CheckIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The form's own rules on a draft, so the page lists exactly what the
+    server will refuse. Pure: reads and writes nothing."""
+    await _require(db, user, CREATE)
+    rec = jsl_cwp.clean_record(body.record)
+    issues = jsl_cwp.check_record(rec, valid_from=fmt.parse_dt(body.validFrom), valid_to=fmt.parse_dt(body.validTo),
+                                  location=body.location, work_description=body.workDescription)
+    return {"issues": [i.as_dict() for i in issues], "applicableBlocks": jsl_cwp.applicable_blocks(rec["workTypes"]),
+            "gasTestApplies": jsl_cwp.gas_test_applies(rec["workTypes"], rec["gasLog"]),
+            "gasRows": [jsl_cwp.gas_row_verdict(g, hot_work="HOT_WORK" in rec["workTypes"]).__dict__ for g in rec["gasLog"]]}
 
 
 @router.post("/formats/jsl/permits", status_code=status.HTTP_201_CREATED)

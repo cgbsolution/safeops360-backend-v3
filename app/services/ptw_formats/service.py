@@ -191,6 +191,7 @@ def build_permit_create(
     valid_from: datetime, valid_to: datetime, receiver_id: str, issuer_id: str,
     department_id: str | None, contractor_company_id: str | None, shift_id: str | None,
     gps: tuple[float | None, float | None] = (None, None),
+    hira: tuple[str | None, str | None] = (None, None),
 ):
     from app.schemas.permit import (  # noqa: PLC0415
         CrewMemberInput,
@@ -252,6 +253,9 @@ def build_permit_create(
         flraRequired=False,   # the JSL form references the HIRA/JSA instead (check 1)
         contractorCompanyId=contractor_company_id,
         rescuePlan=None,
+        # Raised from a HIRA hazard row: same provenance as the standard wizard.
+        hiraEntryId=hira[0],
+        hiraEntryHazardId=hira[1],
     )
 
 
@@ -301,8 +305,12 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
     decl = body.get("declaration") or {}
     if not decl.get("accepted"):
         issues.append(jsl_cwp.Issue("declaration", "Read and accept the declaration."))
-    if not (decl.get("signatureImageBase64") or "").startswith("data:image/"):
+    sig_img = str(decl.get("signatureImageBase64") or "")
+    if not sig_img.startswith("data:image/"):
         issues.append(jsl_cwp.Issue("declaration", "Sign the declaration."))
+    elif len(sig_img) > 400_000:
+        # Never truncate: a cut data URL is a corrupt image on the record.
+        issues.append(jsl_cwp.Issue("declaration", "The signature image is too large. Clear it and sign again."))
     errs = jsl_cwp.errors(issues)
     if errs:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -316,12 +324,13 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
         receiver_id=user.id, issuer_id=issuer_id, department_id=body.get("departmentId"),
         contractor_company_id=body.get("contractorCompanyId"), shift_id=await _shift_id_for(db, rec["shift"]),
         gps=(body.get("gpsLatitude"), body.get("gpsLongitude")),
+        hira=(body.get("hiraEntryId") or None, body.get("hiraEntryHazardId") or None),
     )
     opts = CreateOptions(attach_annexures=False, workflow_record_type=jsl_cwp.WORKFLOW_RECORD_TYPE, start_workflow=False)
     permit = await create_permit_record(db, payload, user, opts)
 
     now = datetime.now(timezone.utc)
-    sig = str(decl.get("signatureImageBase64"))[:60000]
+    sig = sig_img
     data = {**rec, "originalValidTo": _iso(vt), "signatures": {
         "receiver": {"name": user.name, "userId": user.id, "at": _iso(now), "source": "DIGITAL", "signatureImage": sig},
     }, "closure": {}, "handover": []}
@@ -592,6 +601,9 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
         "signatures": sigs,
         "handover": handover,
         "issues": [i.as_dict() for i in issues],
+        "gasVerdicts": [jsl_cwp.gas_row_verdict(g, hot_work="HOT_WORK" in clean["workTypes"]).__dict__
+                        for g in clean["gasLog"]],
+        "applicableBlocks": jsl_cwp.applicable_blocks(clean["workTypes"]),
         "scanWarnings": (rec_row.scanMeta or {}).get("warnings") if rec_row.source == "PAPER_SCAN" else None,
         "createdAt": _iso(rec_row.createdAt),
     }
