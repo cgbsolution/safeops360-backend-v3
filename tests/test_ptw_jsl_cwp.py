@@ -1,0 +1,383 @@
+"""JSL Hisar Common Work Permit (IS 17893:2023): the form's rules, the paper
+stage mapping and the scan normalisers. All pure: no DB, no model calls."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.services import ptw_scan as base
+from app.services.ptw_formats import format_for_plant_code, get_format, jsl_cwp, jsl_scan
+
+IST = timezone(timedelta(minutes=330))
+T0 = datetime(2026, 12, 3, 9, 0, tzinfo=IST)
+
+
+def _answers(block: str, answer: str = "DONE") -> dict:
+    return {i["code"]: {"answer": answer, "remark": None} for i in jsl_cwp.BLOCK_BY_CODE[block]["items"]}
+
+
+def _record(work_types: list[str], **over) -> dict:
+    """A complete, valid record for the given work types."""
+    checks = {c["code"]: {"answer": "YES", "detail": None} for c in jsl_cwp.SAFETY_CHECKS}
+    checks["S1"]["detail"] = "HIRA/HRD/112"
+    checks["S7"]["detail"] = "Helmet, shoes, goggles, gloves"
+    raw = {
+        "workTypes": work_types, "unit": "HRD", "shift": "A",
+        "safetyChecks": checks,
+        "loto": {"sheetAttached": "NO", "rows": []},
+        "gasLog": [], "persons": [{"name": "Ramesh Kumar", "htFit": True}, {"name": "Suresh", "htFit": True}],
+        "backSide": {b: _answers(b) for b in jsl_cwp.applicable_blocks(jsl_cwp.clean_work_types(work_types))},
+    }
+    if set(work_types) & jsl_cwp.GAS_TEST_REQUIRED:
+        raw["gasLog"] = [{"o2": 20.9, "lel": 0, "testerName": "Gas Tester", "phase": "BEFORE_ISSUE"}]
+    if set(work_types) & jsl_cwp.LOTO_ROWS_REQUIRED:
+        raw["loto"]["rows"] = [{"controlType": "ELECTRICAL", "control": "MCC-4 feeder 12", "lockNo": "L-221", "tagged": "Y"}]
+    raw.update(over)
+    return jsl_cwp.clean_record(raw)
+
+
+def _check(rec: dict, hours: float = 8, **kw) -> list[jsl_cwp.Issue]:
+    return jsl_cwp.check_record(rec, valid_from=T0, valid_to=T0 + timedelta(hours=hours),
+                                location=kw.get("location", "HRD Bay 3, Mill stand"),
+                                work_description=kw.get("work_description", "Replace worn roller bearing on stand 2"))
+
+
+def _msgs(issues) -> list[str]:
+    return [i.message for i in jsl_cwp.errors(issues)]
+
+
+# ── registry & definition ──────────────────────────────────────────────────
+def test_registry_maps_jsl_hisar_only(monkeypatch):
+    monkeypatch.delenv("PTW_FORMAT_BY_PLANT", raising=False)
+    assert format_for_plant_code("JSL-HSR") == "JSL_CWP"
+    assert format_for_plant_code("PIL-BLR") is None
+    assert get_format("JSL_CWP") is jsl_cwp
+    assert get_format(None) is None
+
+
+def test_definition_is_json_and_complete():
+    d = json.loads(json.dumps(jsl_cwp.definition(), ensure_ascii=False))
+    assert len(d["workTypes"]) == 9
+    assert [c["code"] for c in d["safetyChecks"]] == [f"S{i}" for i in range(1, 14)]
+    assert [b["code"] for b in d["blocks"]] == list("ABCDEFGHI")
+    # Every work type except Other points at its own back-side block.
+    assert {w["block"] for w in d["workTypes"] if w["code"] != "OTHER"} == set("BCDEFGHI")
+    # ★ items as printed: General has none; every Hot Work line B1–B6 is critical.
+    assert not any(i["critical"] for i in jsl_cwp.BLOCK_BY_CODE["A"]["items"])
+    assert [i["code"] for i in jsl_cwp.BLOCK_BY_CODE["B"]["items"] if i["critical"]] == [f"B{i}" for i in range(1, 7)]
+
+
+# ── derived facts ──────────────────────────────────────────────────────────
+def test_blocks_type_and_hazards():
+    wt = jsl_cwp.clean_work_types(["WORK_AT_HEIGHT", "HOT_WORK", "bogus", "HOT_WORK"])
+    assert wt == ["HOT_WORK", "WORK_AT_HEIGHT"]  # paper order, deduped, unknown dropped
+    assert jsl_cwp.applicable_blocks(wt) == ["A", "B", "C"]
+    assert jsl_cwp.base_permit_type(wt) == "HOT_WORK"
+    assert jsl_cwp.extra_hazards(wt) == ["WORK_AT_HEIGHT"]
+    assert jsl_cwp.base_permit_type(["COLD_WORK"]) == "GENERAL_COLD"
+    assert jsl_cwp.extra_hazards(["COLD_WORK"]) == []
+    assert jsl_cwp.base_permit_type(["EOT_CRANE_GANTRY", "CONFINED_SPACE"]) == "CONFINED_SPACE"
+    assert jsl_cwp.applicable_blocks(["OTHER"]) == ["A"]
+
+
+def test_gas_test_applies():
+    assert jsl_cwp.gas_test_applies(["HOT_WORK"])
+    assert not jsl_cwp.gas_test_applies(["EXCAVATION"])
+    assert jsl_cwp.gas_test_applies(["EXCAVATION"], [{"o2": 20.9}])
+    assert not jsl_cwp.gas_test_applies(["COLD_WORK"], [{"o2": 20.9}])
+
+
+def test_clean_record_drops_what_the_form_does_not_have():
+    rec = jsl_cwp.clean_record({
+        "workTypes": ["COLD_WORK", "X"], "unit": "hrd", "shift": "d",
+        "safetyChecks": {"S1": {"answer": "yes"}, "S99": {"answer": "YES"}, "S2": {"answer": "maybe"}},
+        "loto": {"rows": [{"control": "", "lockNo": ""}, {"control": "Valve V-3", "lockNo": "9", "tagged": "yes"}]},
+        "gasLog": [{"o2": "", "lel": None}, {"o2": "20.8 %", "lel": "0", "phase": "weird"}],
+        "persons": [{"name": "  "}, {"name": "A  B"}],
+        "backSide": {"I": {"I1": {"answer": "done"}, "Z9": {"answer": "DONE"}}, "Q": {}},
+        "otherWorkType": "ignored without OTHER",
+    })
+    assert rec["workTypes"] == ["COLD_WORK"] and rec["unit"] == "HRD" and rec["shift"] is None
+    assert set(rec["safetyChecks"]) == {"S1", "S2"} and rec["safetyChecks"]["S2"]["answer"] is None
+    assert rec["loto"]["rows"] == [{"controlType": None, "control": "Valve V-3", "lockNo": "9", "tagged": "Y", "remarks": None}]
+    assert len(rec["gasLog"]) == 1 and rec["gasLog"][0]["o2"] == 20.8 and rec["gasLog"][0]["phase"] == "BEFORE_ISSUE"
+    assert rec["persons"] == [{"name": "A B", "userId": None, "htFit": False}]
+    assert rec["backSide"] == {"I": {"I1": {"answer": "DONE", "remark": None}}}
+    assert rec["otherWorkType"] is None
+
+
+# ── record checks ──────────────────────────────────────────────────────────
+@pytest.mark.parametrize("wt", [["COLD_WORK"], ["HOT_WORK"], ["CONFINED_SPACE"], ["WORK_AT_HEIGHT"],
+                                ["EXCAVATION"], ["ELECTRICAL_SHUTDOWN"], ["EOT_CRANE_GANTRY"],
+                                ["LIFTING_RIGGING"], ["HOT_WORK", "WORK_AT_HEIGHT", "CONFINED_SPACE"]])
+def test_complete_record_has_no_errors(wt):
+    assert _msgs(_check(_record(wt))) == []
+
+
+def test_empty_record_reports_every_section():
+    issues = jsl_cwp.check_record(jsl_cwp.clean_record({}))
+    sections = {i.section for i in jsl_cwp.errors(issues)}
+    assert {"workType", "workDescription", "safetyChecks", "persons"} <= sections
+
+
+def test_validity_at_most_8_hours():
+    assert any("at most 8 hrs" in m for m in _msgs(_check(_record(["COLD_WORK"]), hours=8.5)))
+    assert any("after the 'From'" in m for m in _msgs(_check(_record(["COLD_WORK"]), hours=0)))
+
+
+def test_safety_check_rules():
+    rec = _record(["COLD_WORK"])
+    rec["safetyChecks"]["S4"]["answer"] = "NO"
+    rec["safetyChecks"]["S1"]["detail"] = None
+    rec["safetyChecks"]["S13"]["answer"] = "NA"
+    msgs = _msgs(_check(rec))
+    assert any("Safety check 4 is No" in m for m in msgs)
+    assert any("Safety check 1: fill in 'HIRA/JSA Doc. No.'" in m for m in msgs)
+    assert any("Safety check 13 cannot be NA" in m for m in msgs)
+
+
+def test_s11_no_is_allowed_with_a_specification_and_warns():
+    rec = _record(["COLD_WORK"])
+    rec["safetyChecks"]["S11"] = {"answer": "NO", "detail": None}
+    assert any("Safety check 11: fill in" in m for m in _msgs(_check(rec)))
+    rec["safetyChecks"]["S11"]["detail"] = "Factory licence renewal pending"
+    issues = _check(rec)
+    assert _msgs(issues) == []
+    assert any(i.severity == "warning" and "Safety check 11" in i.message for i in issues)
+
+
+def test_hot_work_needs_gas_test_with_zero_lel():
+    rec = _record(["HOT_WORK"], gasLog=[])
+    assert any("gas test taken before issue" in m for m in _msgs(_check(rec)))
+    rec = _record(["HOT_WORK"], gasLog=[{"o2": 20.9, "lel": 2, "testerName": "T", "phase": "BEFORE_ISSUE"}])
+    assert any("LEL 2 % is above 0 %" in m for m in _msgs(_check(rec)))
+    # The same reading is fine for cold work in a confined-space-free area (LEL ≤ 5).
+    assert jsl_cwp.gas_row_verdict({"o2": 20.9, "lel": 2}, hot_work=False).ok
+
+
+def test_gas_limits_and_toxic_tlv():
+    v = jsl_cwp.gas_row_verdict({"o2": 19.0, "lel": 0}, hot_work=True)
+    assert not v.ok and "oxygen deficient" in v.problems[0]
+    v = jsl_cwp.gas_row_verdict({"o2": 23.5, "lel": 0}, hot_work=True)
+    assert "oxygen enrichment" in v.problems[0]
+    assert not jsl_cwp.gas_row_verdict({"o2": 20.9, "lel": 0, "toxicGas": "CO", "toxicPpm": 40}, hot_work=True).ok
+    assert jsl_cwp.gas_row_verdict({"o2": 20.9, "lel": 0, "toxicGas": "CO", "toxicPpm": 10}, hot_work=True).ok
+    v = jsl_cwp.gas_row_verdict({"o2": 20.9, "lel": 0, "toxicGas": "Benzene", "toxicPpm": 1}, hot_work=True)
+    assert "No TLV given" in v.problems[0]
+    assert jsl_cwp.gas_readings_payload({"o2": 20.9, "lel": 0, "toxicGas": "h2s", "toxicPpm": 1}) == [
+        {"parameter": "O2", "value": 20.9, "unit": "%"}, {"parameter": "LEL", "value": 0.0, "unit": "%"},
+        {"parameter": "H2S", "value": 1.0, "unit": "ppm"}]
+
+
+def test_electrical_and_gantry_need_tagged_loto_rows():
+    rec = _record(["ELECTRICAL_SHUTDOWN"], loto={"rows": []})
+    assert any("needs the isolations listed" in m for m in _msgs(_check(rec)))
+    rec = _record(["EOT_CRANE_GANTRY"], loto={"rows": [{"control": "DSL", "lockNo": "", "tagged": "N"}]})
+    msgs = _msgs(_check(rec))
+    assert any("write the lock number" in m for m in msgs) and any("must be tagged" in m for m in msgs)
+
+
+def test_height_needs_ht_fit_and_s10_yes():
+    rec = _record(["WORK_AT_HEIGHT"], persons=[{"name": "Ramesh", "htFit": False}])
+    rec["safetyChecks"]["S10"]["answer"] = "NA"
+    msgs = _msgs(_check(rec))
+    assert any("confirm Ht fit for Ramesh" in m for m in msgs)
+    assert any("Safety check 10 must be Yes" in m for m in msgs)
+
+
+def test_back_side_every_applicable_block_and_critical_na_needs_reason():
+    rec = _record(["HOT_WORK"])
+    del rec["backSide"]["B"]["B8"]
+    rec["backSide"]["B"]["B3"] = {"answer": "NA", "remark": None}  # ★
+    rec["backSide"]["B"]["B7"] = {"answer": "NA", "remark": None}  # not ★: no reason needed
+    msgs = _msgs(_check(rec))
+    assert any("(B) HOT WORK: tick Done or NA for B8" in m for m in msgs)
+    assert any("B3 is critical" in m for m in msgs)
+    assert not any("B7" in m for m in msgs)
+    assert any("Safety check 13 says the back side is complete" in m for m in msgs)
+    rec["backSide"]["B"]["B3"]["remark"] = "No combustibles in the bay"
+    rec["backSide"]["B"]["B8"] = {"answer": "DONE", "remark": None}
+    assert _msgs(_check(rec)) == []
+
+
+def test_excavation_gas_test_is_only_prompted():
+    issues = _check(_record(["EXCAVATION"]))
+    assert _msgs(issues) == []
+    assert any(i.section == "gasTest" and i.severity == "warning" for i in issues)
+
+
+# ── closure & extension ────────────────────────────────────────────────────
+def _closure(**over):
+    items = {c: "DONE" for c in jsl_cwp.CLOSURE_ITEM_CODES}
+    items.update(over)
+    return items
+
+
+def test_closure_blocker():
+    assert jsl_cwp.closure_blocker(_closure(), outcome="COMPLETED", has_loto=True) is None
+    assert "tick" in jsl_cwp.closure_blocker({}, outcome="COMPLETED", has_loto=False)
+    assert jsl_cwp.closure_blocker(_closure(LOTO_REMOVED="NA", GUARDS_REINSTATED="NA"), outcome="COMPLETED",
+                                   has_loto=False) is None
+    assert "cannot be NA" in jsl_cwp.closure_blocker(_closure(LOTO_REMOVED="NA"), outcome="COMPLETED", has_loto=True)
+    assert "cannot be NA" in jsl_cwp.closure_blocker(_closure(HOUSEKEEPING="NA"), outcome="COMPLETED", has_loto=False)
+    # A job stopped part-way: "Job completed" may be NA.
+    assert jsl_cwp.closure_blocker(_closure(JOB_COMPLETED="NA"), outcome="PARTIALLY_COMPLETED", has_loto=False) is None
+    assert jsl_cwp.closure_blocker(_closure(JOB_COMPLETED="NA"), outcome="COMPLETED", has_loto=False)
+
+
+def test_extension_blocker():
+    end = T0 + timedelta(hours=8)
+    ok = dict(original_valid_to=end, current_valid_to=end, new_valid_to=end + timedelta(hours=4),
+              same_workers=True, crew_changed=False, gas_needed=False, gas_retested=False)
+    assert jsl_cwp.extension_blocker(**ok) is None
+    assert "workers are the same" in jsl_cwp.extension_blocker(**{**ok, "same_workers": False})
+    assert "crew changed" in jsl_cwp.extension_blocker(**{**ok, "crew_changed": True})
+    msg = jsl_cwp.extension_blocker(**{**ok, "current_valid_to": end + timedelta(hours=3),
+                                       "new_valid_to": end + timedelta(hours=5)})
+    assert "4 hours in total" in msg and "1 h is left" in msg
+    assert "fresh gas test" in jsl_cwp.extension_blocker(**{**ok, "gas_needed": True})
+    assert jsl_cwp.extension_blocker(**{**ok, "gas_needed": True, "gas_retested": True}) is None
+
+
+# ── paper stage ────────────────────────────────────────────────────────────
+def _sig(*keys):
+    return {k: {"signed": True} for k in keys}
+
+
+@pytest.mark.parametrize("signed,stage", [
+    ((), "ISSUER"),
+    (("receiver",), "ISSUER"),
+    (("receiver", "issuer"), "AREA_INCHARGE"),
+    (("receiver", "issuer", "areaIncharge"), "ACTIVE"),
+    (("receiver", "issuer", "areaIncharge", "closureReceiver"), "WORK_COMPLETED"),
+    (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer"), "HANDBACK"),
+    (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer", "closureAreaIncharge"), "CLOSED"),
+    (("receiver", "issuer", "areaIncharge", "closureIssuer"), "ACTIVE"),
+])
+def test_paper_stage(signed, stage):
+    got, _notes = jsl_cwp.paper_stage(_sig(*signed))
+    assert got == stage
+    assert stage in jsl_cwp.STAGE_LABEL
+
+
+def test_paper_stage_notes_odd_signatures():
+    _, notes = jsl_cwp.paper_stage(_sig("areaIncharge"))
+    assert any("Issuer did not" in n for n in notes)
+    _, notes = jsl_cwp.paper_stage(_sig("closureReceiver", "closureIssuer", "closureAreaIncharge"))
+    assert any("declaration is not fully signed" in n for n in notes)
+
+
+# ── scan normalisers ───────────────────────────────────────────────────────
+@pytest.mark.parametrize("raw,want", [("05/12/2026", "2026-12-05"), ("5-12-26", "2026-12-05"),
+                                      ("2026-12-05", "2026-12-05"), ("31/02/2026", None), ("", None)])
+def test_scan_date(raw, want):
+    assert jsl_scan._date(raw) == want
+
+
+@pytest.mark.parametrize("raw,want", [("09:30", "09:30"), ("9.30", "09:30"), ("2 pm", "14:00"), ("12am", "00:00"),
+                                      ("1730", "17:30"), ("17:30 hrs", "17:30"), ("25:00", None), ("noon", None)])
+def test_scan_time(raw, want):
+    assert jsl_scan._time(raw) == want
+
+
+def _front_raw(**over) -> dict:
+    raw = {
+        "isPermit": True,
+        "serialNo": {"v": "HRD/1042", "c": 0.95},
+        "unit": {"v": "HRD", "c": 0.95},
+        "workTypes": {"v": ["HOT_WORK", "WORK_AT_HEIGHT"], "c": 0.9},
+        "dateFrom": {"v": "03/12/2026", "c": 0.9}, "dateTo": {"v": None, "c": 0},
+        "timeFrom": {"v": "09:00", "c": 0.9}, "timeTo": {"v": "17:00", "c": 0.9},
+        "shift": {"v": "A", "c": 0.9},
+        "location": {"v": "Mill Stand 2", "c": 0.85},
+        "workDescription": {"v": "Welding of guide on mill stand 2", "c": 0.8},
+        "checks": {f"S{i}": {"a": "Y", "c": 0.9} for i in range(1, 14)},
+        "gas": [{"time": "08:45", "o2": "20.9", "lel": 0, "tester": "Gas Tester", "c": 0.9},
+                {"time": "13:00", "o2": 20.8, "lel": 0, "tester": "Gas Tester", "c": 0.9}],
+        "persons": [{"name": "Ramesh Kumar", "htFit": True, "c": 0.9}],
+        "declaration": {"receiver": {"name": "Anil Sharma", "signed": True, "at": "03/12/2026 08:40"},
+                        "issuer": {"name": "B. Singh", "signed": True, "at": "03/12/2026 08:50"},
+                        "areaIncharge": {"name": "Pooja Verma", "signed": False}},
+        "closure": {"items": {"JOB_COMPLETED": True}},
+        "unreadable": ["location"],
+    }
+    raw.update(over)
+    return raw
+
+
+def test_normalise_front():
+    raw = _front_raw()
+    raw["checks"]["S5"] = {"a": "NA", "c": 0.9}
+    raw["checks"]["S6"] = {"a": "N/A", "c": 0.9}
+    f = jsl_scan.normalise_front(raw)
+    # "NA" is an answer on this form, not a blank.
+    assert f["safetyChecks"]["S5"]["answer"] == "NA" and f["safetyChecks"]["S6"]["answer"] == "NA"
+    assert f["validFrom"] == "2026-12-03T09:00" and f["validTo"] == "2026-12-03T17:00"  # one date = same day
+    assert f["workTypes"] == ["HOT_WORK", "WORK_AT_HEIGHT"]
+    assert f["safetyChecks"]["S1"]["answer"] == "YES"
+    assert f["gas"][0]["o2"] == 20.9
+    assert f["declaration"]["issuer"] == {"name": "B. Singh", "signed": True, "at": "2026-12-03T08:50"}
+    assert f["closureItems"]["JOB_COMPLETED"] is True and f["closureItems"]["TOOLS_REMOVED"] is False
+    assert jsl_scan.normalise_front({"isPermit": False}) == {"isPermit": False}
+
+
+def test_normalise_front_warns_on_past_midnight():
+    f = jsl_scan.normalise_front(_front_raw(timeFrom={"v": "22:00", "c": 0.9}, timeTo={"v": "06:00", "c": 0.9}))
+    assert any("past midnight" in w for w in f["warnings"])
+
+
+def test_normalise_back():
+    b = jsl_scan.normalise_back({"isBackSide": True, "answers": {"A1": "D", "B3": "NA", "Z1": "D", "B4": None},
+                                 "remarks": {"B3": "no combustibles"}, "blockConfidence": {"A": 0.9, "Q": 1}})
+    assert b["backSide"] == {"A": {"A1": {"answer": "DONE", "remark": None}},
+                             "B": {"B3": {"answer": "NA", "remark": "no combustibles"}}}
+    assert b["blockConf"] == {"A": 0.9}
+    assert jsl_scan.normalise_back({})["present"] is False
+
+
+def _masters() -> base.Masters:
+    return base.Masters(
+        plant_id="p1", plant_name="JSL Hisar",
+        areas=[("a1", "Mill Stand 2"), ("a2", "Annealing Line")],
+        departments=[], contractors=[],
+        users=[("u1", "Anil Sharma"), ("u2", "Balwinder Singh"), ("u3", "Pooja Verma"), ("u4", "Ramesh Kumar")],
+        current_user_id="u9",
+    )
+
+
+def test_build_review():
+    front = jsl_scan.normalise_front(_front_raw())
+    back = jsl_scan.normalise_back({"isBackSide": True, "answers": {"A1": "D"}})
+    r = jsl_scan.build_review(front, back, _masters())
+    assert r["areaId"] == "a1"
+    assert r["people"]["receiver"]["userId"] == "u1"
+    assert r["people"]["areaIncharge"]["userId"] == "u3"
+    assert r["record"]["persons"] == [{"name": "Ramesh Kumar", "userId": "u4", "htFit": True}]
+    assert [g["phase"] for g in r["record"]["gasLog"]] == ["BEFORE_ISSUE", "RETEST"]
+    assert r["record"]["gasLog"][0]["at"] == "2026-12-03T08:45"
+    # Receiver + issuer signed, area in-charge not → the area in-charge approves in the tool.
+    assert r["stage"] == "AREA_INCHARGE"
+    assert r["signatures"]["issuer"]["writtenName"] == "B. Singh" and "name" not in r["signatures"]["issuer"]
+    assert "writtenName" in r["signatures"]["checklistGasTester"]
+    assert r["fields"]["location"]["status"] == "unreadable"
+    assert any("block(s) B, C" in w for w in r["warnings"])
+    # The review's record is something clean_record keeps as is.
+    assert jsl_cwp.clean_record(r["record"])["workTypes"] == ["HOT_WORK", "WORK_AT_HEIGHT"]
+
+
+def test_build_review_without_back_side():
+    r = jsl_scan.build_review(jsl_scan.normalise_front(_front_raw()), jsl_scan.normalise_back({}), _masters())
+    assert any("back side" in w for w in r["warnings"])
+    assert r["record"]["backSide"] == {}
+
+
+# ── routing ────────────────────────────────────────────────────────────────
+def test_format_routes_mount_before_permit_detail():
+    from app.main import app
+
+    paths = [getattr(r, "path", "") for r in app.routes]
+    assert paths.index("/api/ptw/formats/for-plant") < paths.index("/api/ptw/{permit_id}")
+    assert "/api/ptw/{permit_id}/form" in paths

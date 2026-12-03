@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -137,12 +138,43 @@ async def _link_loto_execution(db: AsyncSession, permit: Permit, execution_id: s
     await db.flush()
 
 
+@dataclass
+class CreateOptions:
+    """How a permit is being raised. The defaults are the New Permit wizard /
+    mobile app (`POST /api/ptw`); plant formats (app/services/ptw_formats)
+    pass their own. Never built from request input."""
+
+    # A filled-in paper permit being digitised: the work may already be over,
+    # so a past window is allowed, the paper's receiver is the originator, and
+    # competency / impairment findings become warnings instead of refusals
+    # (the people signed for it on paper; the record must show what happened).
+    paper_import: bool = False
+    # The standard hazard-annexure checklists. A plant format brings its own.
+    attach_annexures: bool = True
+    # WorkflowDefinition.recordType to run instead of the permit's risk type.
+    workflow_record_type: str | None = None
+    # False: the caller positions the workflow itself (paper import).
+    start_workflow: bool = True
+    warnings: list[str] = field(default_factory=list)
+
+
 @router.post("", response_model=PermitOut, status_code=status.HTTP_201_CREATED)
 async def create_permit(
     payload: PermitCreate,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> PermitOut:
+    permit = await create_permit_record(db, payload, user)
+    return PermitOut.model_validate(permit)
+
+
+async def create_permit_record(
+    db: AsyncSession,
+    payload: PermitCreate,
+    user: User,
+    opts: CreateOptions | None = None,
+) -> Permit:
+    opts = opts or CreateOptions()
     create_check = await can(db, user.id, "PTW.CREATE", PermissionContext(plant_id=payload.plantId))
     if not create_check.allowed:
         raise HTTPException(status.HTTP_403_FORBIDDEN, create_check.reason or "Access denied")
@@ -151,9 +183,13 @@ async def create_permit(
     if plant is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid plant")
 
+    # The paper's receiver raised it; the person digitising it is recorded on
+    # the format record and the attached scan.
+    originator_id = payload.receiverId if opts.paper_import else user.id
+
     if payload.issuerId == payload.receiverId:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Issuer and receiver cannot be the same person.")
-    if payload.issuerId == user.id:
+    if payload.issuerId == originator_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Originator cannot be their own issuer.")
 
     issuer = await db.get(User, payload.issuerId)
@@ -188,6 +224,9 @@ async def create_permit(
         comp = await check_competency_for_permit_type(db, payload.receiverId, _type_code)
         if not comp.ok:
             msgs = [b.message for b in comp.blockers]
+            if opts.paper_import:
+                opts.warnings.append(f"Receiver {receiver.name} ({_type_code}): " + "; ".join(msgs))
+                continue
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,
                 f"Receiver {receiver.name} cannot hold this permit ({_type_code}):\n"
@@ -197,7 +236,7 @@ async def create_permit(
     # Validity window
     if payload.validTo <= payload.validFrom:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Valid To must be later than Valid From.")
-    if payload.validTo.timestamp() < datetime.now(timezone.utc).timestamp() - 300:
+    if not opts.paper_import and payload.validTo.timestamp() < datetime.now(timezone.utc).timestamp() - 300:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Valid To cannot be in the past.")
     # Validity cap is the TIGHTEST across every hazard in force: a 72h height
     # job that also involves hot work is capped at 24h, because there is no way
@@ -218,7 +257,7 @@ async def create_permit(
     # NOT a create-time block — the permit is raised, and the approval gate in
     # workflow_engine.approve holds it at Issuer Review until the controls are
     # recorded.
-    if payload.areaId:
+    if payload.areaId and not opts.paper_import:
         from types import SimpleNamespace
 
         from app.routers.ptw_ops import permit_decision
@@ -306,7 +345,7 @@ async def create_permit(
         scopeOfWork=payload.scopeOfWork,
         validFrom=payload.validFrom,
         validTo=payload.validTo,
-        originatorId=user.id,
+        originatorId=originator_id,
         issuerId=payload.issuerId,
         receiverId=payload.receiverId,
         contractorName=payload.contractorName,
@@ -372,6 +411,7 @@ async def create_permit(
         from app.services.competency import check_competency_for_permit_type
         from app.services.ppe_gate import check_ppe_for_crew
 
+        crew_not_competent: set[str] = set()
         for c in payload.workCrew:
             # Union rule again: a crew member must clear every hazard on the
             # permit, not only the base type.
@@ -381,6 +421,12 @@ async def create_permit(
                     continue
                 target = await db.get(User, c.userId)
                 msgs = [b.message for b in crew_comp.blockers]
+                if opts.paper_import:
+                    crew_not_competent.add(c.userId)
+                    opts.warnings.append(
+                        f"Crew member {target.name if target else c.userId} ({_type_code}): " + "; ".join(msgs)
+                    )
+                    continue
                 raise HTTPException(
                     status.HTTP_400_BAD_REQUEST,
                     (
@@ -407,7 +453,8 @@ async def create_permit(
                 permitId=permit.id,
                 userId=c.userId,
                 role=c.role,
-                trainingValidAtIssuance=True,  # passed competency check
+                # passed the competency check (a paper import records a failure instead)
+                trainingValidAtIssuance=c.userId not in crew_not_competent,
                 ppeValidAtIssuance=ppe_res.ok if ppe_res else None,
                 ppeValidationNotes=(
                     ppe_res.summary() if ppe_res and not ppe_res.ok else None
@@ -469,7 +516,8 @@ async def create_permit(
     base_hazard = hazard_for_base_type(payload.type)
     sent_by_hazard = {h.hazardType: h for h in payload.hazards}
 
-    for hazard in effective_hazards(payload.type, attached_hazards):
+    # A plant format carries its own back-side checklist (PermitFormRecord).
+    for hazard in (effective_hazards(payload.type, attached_hazards) if opts.attach_annexures else []):
         sent = sent_by_hazard.get(hazard)
         annexure = await attach_annexure(
             db,
@@ -484,7 +532,8 @@ async def create_permit(
                 db, annexure=annexure, answers=sent.answers, user_id=user.id
             )
 
-    await annexure_service.stamp_annexure_completion(db, permit.id, user.id)
+    if opts.attach_annexures:
+        await annexure_service.stamp_annexure_completion(db, permit.id, user.id)
 
     # NOTE: creation deliberately does NOT hard-block on an incomplete
     # checklist. The hard gate is the EHS officer's certification (see
@@ -507,6 +556,9 @@ async def create_permit(
     await db.flush()
     await db.refresh(permit)
 
+    if not opts.start_workflow:
+        return permit
+
     try:
         async with db.begin_nested():
             await workflow_engine.initiate(
@@ -521,7 +573,8 @@ async def create_permit(
                     # hot-work annexure routes through the hot-work approval
                     # chain (Issuer → Safety Officer → Plant Head). No new
                     # workflow steps and no re-seed of seed_workflows.py.
-                    "type": (permit.effectiveRiskType or permit.type).value,
+                    # A plant format names its own chain (e.g. JSL_CWP).
+                    "type": opts.workflow_record_type or (permit.effectiveRiskType or permit.type).value,
                     "baseType": permit.type.value,
                     "plantId": permit.plantId,
                     "originatorId": permit.originatorId,
@@ -545,7 +598,7 @@ async def create_permit(
     # serialization triggers a lazy load on the expired attribute and dies
     # with MissingGreenlet (sync code attempting async IO).
     await db.refresh(permit)
-    return PermitOut.model_validate(permit)
+    return permit
 
 
 # ── Form masters ─────────────────────────────────────────────────────

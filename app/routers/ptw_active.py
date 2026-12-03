@@ -99,6 +99,8 @@ class ExtensionRequest(BaseModel):
     newValidTo: datetime
     reason: str = Field(min_length=5)
     evidence: PtwEvidenceInput | None = None
+    # Plant-format permits (JSL): "allowed only if the workers are the same".
+    sameWorkers: bool | None = None
 
 
 class ExtensionDecision(BaseModel):
@@ -393,6 +395,11 @@ async def request_extension(
             status.HTTP_400_BAD_REQUEST,
             "newValidTo must be later than the current validTo.",
         )
+    from app.services.ptw_formats import service as fmt  # noqa: PLC0415
+
+    form_blocker = await fmt.extension_blocker_for(db, permit, new_to, payload.sameWorkers)
+    if form_blocker:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, form_blocker)
 
     await _evidence_or_422(
         db,
@@ -426,10 +433,13 @@ async def decide_extension(
 ) -> dict[str, Any]:
     permit = await _load_permit_or_403(db, permit_id, user, "PTW.UPDATE")
     role_codes = await get_user_role_codes(db, user.id)
+    from app.services.ptw_formats import service as fmt  # noqa: PLC0415
+
     if not any(
         r in {"PERMIT_ISSUER", "SAFETY_OFFICER", "HSE_MANAGER", "ADMIN", "SYSTEM_ADMIN", "PLANT_HEAD"}
         for r in role_codes
-    ):
+    ) and not await fmt.is_named_format_issuer(db, permit, user.id):
+        # A plant-format permit (JSL) is extended by the issuer named on it.
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             "Only Issuer / Safety Officer / Plant Head / HSE / Admin can decide extensions.",
@@ -441,6 +451,12 @@ async def decide_extension(
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, f"Extension is already {ext.status}."
         )
+    if payload.decision == "APPROVED":
+        # Re-checked at approval: the 4 h total, the crew and a gas re-test can
+        # all have moved since the request. "Same workers" was confirmed then.
+        form_blocker = await fmt.extension_blocker_for(db, permit, ext.newValidTo, True)
+        if form_blocker:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, form_blocker)
 
     await _evidence_or_422(
         db,

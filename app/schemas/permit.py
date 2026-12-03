@@ -435,6 +435,9 @@ class CompleteRequest(BaseModel):
     workAreaClean: bool
     notes: str | None = None
     evidence: PtwEvidenceInput
+    # Plant-format permits (JSL Common Work Permit): the receiver's closure
+    # ticks, item code → "DONE" | "NA". Ignored for permits without a format.
+    formChecklist: dict[str, str] | None = None
 
 
 class HandbackRequest(BaseModel):

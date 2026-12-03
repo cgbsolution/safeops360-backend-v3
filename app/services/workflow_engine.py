@@ -289,6 +289,14 @@ async def _enrich_record_data(
                     "baseType", p.type.value if hasattr(p.type, "value") else p.type
                 )
                 merged.setdefault("flraRequired", bool(p.flraRequired))
+                # Plant formats (JSL Common Work Permit) route the Area
+                # In-charge steps on approverField "areaInchargeId".
+                if "areaInchargeId" not in merged:
+                    from app.services.ptw_formats.service import area_incharge_id
+
+                    _aic = await area_incharge_id(db, record_id)
+                    if _aic:
+                        merged["areaInchargeId"] = _aic
         # Other modules can be added as their workflows wire up. Falling
         # through with the base dict is safe — we just lose the safety net.
     except Exception:
@@ -1138,6 +1146,84 @@ async def initiate(
         instance_completed=False,
         actor_id=initiator_id,
     )
+    return instance
+
+
+async def initiate_at(
+    db: AsyncSession,
+    *,
+    module: str,
+    record_id: str,
+    record_number: str | None,
+    record_title: str | None,
+    record_data: dict[str, Any],
+    initiator_id: str,
+    plant_id: str | None,
+    start_step_name: str | None,
+    passed_step_comment: str,
+) -> WorkflowInstance:
+    """Open an instance that is ALREADY part-way through its definition.
+
+    For records digitised from paper (a JSL permit signed by its issuer and
+    area in-charge before anyone touched the tool): every step before
+    `start_step_name` is written to history as done on paper, by the person
+    digitising it, with `passed_step_comment`; the open task is created for
+    `start_step_name` only. `start_step_name=None` means the paper record is
+    finished, so the instance is created COMPLETED with no open task.
+
+    Record status is the caller's job (paper states such as Work Completed are
+    not a function of the step alone), so _sync_record_status is not called.
+    """
+    record_type = record_data.get("type")
+    candidates = (await db.execute(
+        select(WorkflowDefinition)
+        .where(WorkflowDefinition.module == module, WorkflowDefinition.isActive == True)  # noqa: E712
+        .options(selectinload(WorkflowDefinition.steps))
+    )).scalars().all()
+    definition = next((d for d in candidates if d.recordType == record_type), None)
+    if definition is None:
+        raise WorkflowError(f"No active workflow definition for {module} {record_type}")
+    steps = sorted(definition.steps, key=lambda s: s.sequence)
+    maker = next((s for s in steps if s.stepType == StepType.MAKER.value), None)
+    if maker is None:
+        raise WorkflowError("Workflow has no MAKER step")
+    target = None
+    if start_step_name is not None:
+        target = next((s for s in steps if s.name == start_step_name), None)
+        if target is None:
+            raise WorkflowError(f"Workflow has no step named {start_step_name!r}")
+
+    now = datetime.now(timezone.utc)
+    instance = WorkflowInstance(
+        definitionId=definition.id,
+        module=module,
+        recordId=record_id,
+        recordNumber=record_number,
+        initiatedById=initiator_id,
+        status=InstanceStatus.IN_PROGRESS.value if target else InstanceStatus.COMPLETED.value,
+        currentStepId=target.id if target else None,
+        currentStepName=target.name if target else None,
+        completedAt=None if target else now,
+    )
+    db.add(instance)
+    await db.flush()
+    db.add(WorkflowHistory(instanceId=instance.id, stepId=maker.id, stepName=maker.name,
+                           action=Action.SUBMITTED.value, performedById=initiator_id, comments=passed_step_comment))
+    for s in steps:
+        if s.sequence <= maker.sequence or (target is not None and s.sequence >= target.sequence):
+            continue
+        if not _evaluate_condition(s.conditionExpr, record_data):
+            continue
+        action = Action.EXECUTED.value if s.stepType == StepType.ASSIGNEE_TASK.value else Action.APPROVED.value
+        db.add(WorkflowHistory(instanceId=instance.id, stepId=s.id, stepName=s.name, action=action,
+                               performedById=initiator_id, comments=passed_step_comment))
+    await db.flush()
+    if target is not None:
+        await _create_task_for_step(
+            db, instance=instance, step=target, record_data=record_data, record_number=record_number,
+            record_title=record_title, module=module, record_id=record_id, initiator_id=initiator_id,
+            plant_id=plant_id,
+        )
     return instance
 
 

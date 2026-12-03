@@ -75,7 +75,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 from app.services.copilot.knowledge.observations import stop_candidates  # noqa: E402
 
-PLANT = dict(code="JSL-HSR", name="JSL Hisar — Stainless Steel Works", location="Hisar",
+PLANT = dict(code="JSL-HSR", name="J - Stainless Steel Works", location="Hisar",
              state="Haryana", unitType="Steel")
 IMPORT_USER_EMAIL = "jsl.import@safeops360.in"
 TEAM_EMAIL = "jsl.hsr.{}@safeops360.in"

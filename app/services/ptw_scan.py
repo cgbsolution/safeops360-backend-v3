@@ -228,17 +228,21 @@ def parse_model_json(raw: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-async def _call(client: Any, model: str, content: list[dict[str, Any]], timeout: float) -> tuple[str, Any]:
+async def _call(client: Any, model: str, content: list[dict[str, Any]], timeout: float,
+                system: str = EXTRACTION_SYSTEM, max_tokens: int = MAX_TOKENS) -> tuple[str, Any]:
     msg = await asyncio.to_thread(
         client.with_options(timeout=timeout, max_retries=0).messages.create,
-        model=model, max_tokens=MAX_TOKENS, system=EXTRACTION_SYSTEM,
+        model=model, max_tokens=max_tokens, system=system,
         messages=[{"role": "user", "content": content}],
     )
     return _response_text(msg), getattr(msg, "usage", None)
 
 
-async def extract(files: list[ScanFile], *, today: str, plant_name: str | None) -> tuple[dict[str, Any], str]:
-    """Run the model. Returns (parsed JSON, method). Raises ScanError on failure."""
+async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
+                  system: str = EXTRACTION_SYSTEM, max_tokens: int = MAX_TOKENS,
+                  label: str = "ptw scan") -> tuple[dict[str, Any], str]:
+    """Run the model. Returns (parsed JSON, method). Raises ScanError on failure.
+    `system` / `max_tokens` let a plant format read its own form (ptw_formats/jsl_scan.py)."""
     from app.core.config import get_settings  # noqa: PLC0415
     from app.services.ai.anthropic_client import _get_client  # noqa: PLC0415
 
@@ -258,7 +262,7 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None) 
         doc = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                                   "data": base64.b64encode(files[0].data).decode()}}
         try:
-            raw, usage = await _call(client, model, [doc, ctx], CALL_TIMEOUT_S)
+            raw, usage = await _call(client, model, [doc, ctx], CALL_TIMEOUT_S, system, max_tokens)
         except Exception as e:  # noqa: BLE001
             err = e
         if err is not None or parse_model_json(raw) is None:
@@ -273,19 +277,19 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None) 
             method, err = "pdf_text", None
             try:
                 raw, usage = await _call(client, model, [{"type": "text", "text": "PERMIT TEXT (extracted from PDF):\n"
-                                                           + text[:60000]}, ctx], max(5.0, left - 1.0))
+                                                           + text[:60000]}, ctx], max(5.0, left - 1.0), system, max_tokens)
             except Exception as e:  # noqa: BLE001
                 err = e
     else:
         blocks = [image_block(f) for f in files]
         try:
-            raw, usage = await _call(client, model, [*blocks, ctx], CALL_TIMEOUT_S)
+            raw, usage = await _call(client, model, [*blocks, ctx], CALL_TIMEOUT_S, system, max_tokens)
         except Exception as e:  # noqa: BLE001
             err = e
     latency_ms = int((time.monotonic() - started) * 1000)
     log.info(
-        "ptw scan: model=%s method=%s files=%d latency_ms=%d tokens_in=%s tokens_out=%s ok=%s",
-        model, method, len(files), latency_ms, getattr(usage, "input_tokens", None),
+        "%s: model=%s method=%s files=%d latency_ms=%d tokens_in=%s tokens_out=%s ok=%s",
+        label, model, method, len(files), latency_ms, getattr(usage, "input_tokens", None),
         getattr(usage, "output_tokens", None), err is None,
     )
     if err is not None:

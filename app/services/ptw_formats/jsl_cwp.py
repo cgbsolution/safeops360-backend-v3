@@ -1,0 +1,720 @@
+"""JSL Hisar "Common Work Permit (As per IS 17893:2023)", plant HRD & CRD.
+
+The client's paper form, transcribed as data so the digital permit can mirror
+it section for section:
+
+  FRONT   type of work (tick all that apply) · work description · 13 safety
+          checks (Yes / No / NA) · LOTO / isolation table · gas test log ·
+          persons on the job (Ht fit) · declaration (Receiver, Issuer, Area
+          In-charge) · permit closure (7 ticks + 3 signatures) · handover /
+          extension (max 4 h, same workers only)
+  BACK    precaution blocks A (all jobs) … I (cold work), each line Done / NA;
+          ★ = critical, [V] = "JSL to validate" (kept, the form is a draft)
+
+Everything here is pure (no DB, no I/O) and unit-tested in
+tests/test_ptw_jsl_cwp.py. The service layer (service.py) turns a record into
+Permit rows; the scan reader (jsl_scan.py) turns a photo into a record.
+
+Interpretations the paper leaves open, decided here and listed in the docs:
+  * NA on a ★ line needs a reason (the paper says "no work until done").
+  * A "No" on a front safety check stops the permit, except check 11 ("If no,
+    please specify"), where a written specification is accepted.
+  * Excavation gas testing is "where required": prompted, not forced.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+FORMAT_CODE = "JSL_CWP"
+VERSION = 1
+WORKFLOW_RECORD_TYPE = "JSL_CWP"
+
+MAX_HOURS = 8
+EXTENSION_MAX_HOURS = 4
+MAX_PERSONS = 30
+MAX_LOTO_ROWS = 20
+MAX_GAS_ROWS = 20
+MAX_HANDOVER_ROWS = 10
+
+HEADER = {
+    "organisation": "Jindal Stainless Limited, Hisar",
+    "plantLine": "Plant – HRD & CRD",
+    "title": "COMMON WORK PERMIT (As per IS 17893:2023)",
+    "docNo": "-",
+    "revNo": "-",
+    "docDate": "-",
+    "copies": "Copies: Original – Book Copy, Duplicate – Field Copy",
+}
+UNITS = ["HRD", "CRD"]
+SHIFTS = ["A", "B", "C"]
+
+# ── TYPE OF WORK ───────────────────────────────────────────────────────────
+# permitType / hazard: the codebase's own vocabularies (app.models.permit), so
+# competency, analytics and the control center keep working on these permits.
+WORK_TYPES: list[dict[str, Any]] = [
+    {"code": "HOT_WORK", "label": "Hot Work", "block": "B", "permitType": "HOT_WORK", "hazard": "HOT_WORK"},
+    {"code": "COLD_WORK", "label": "Cold / General Work", "block": "I", "permitType": "GENERAL_COLD", "hazard": "GENERAL"},
+    {"code": "WORK_AT_HEIGHT", "label": "Work at Height", "block": "C", "permitType": "WORK_AT_HEIGHT", "hazard": "WORK_AT_HEIGHT"},
+    {"code": "CONFINED_SPACE", "label": "Confined Space Entry", "block": "E", "permitType": "CONFINED_SPACE", "hazard": "CONFINED_SPACE"},
+    {"code": "EXCAVATION", "label": "Excavation", "block": "D", "permitType": "EXCAVATION", "hazard": "EXCAVATION"},
+    {"code": "ELECTRICAL_SHUTDOWN", "label": "Electrical Shutdown", "block": "F", "permitType": "ELECTRICAL_LOTO", "hazard": "ELECTRICAL_LOTO"},
+    # Gantry work is work at height on a de-energised crane; it borrows that
+    # type for competency and the register.
+    {"code": "EOT_CRANE_GANTRY", "label": "EOT Crane Gantry", "block": "G", "permitType": "WORK_AT_HEIGHT", "hazard": "WORK_AT_HEIGHT"},
+    {"code": "LIFTING_RIGGING", "label": "Lifting / Rigging", "block": "H", "permitType": "LIFTING", "hazard": "LIFTING"},
+    {"code": "OTHER", "label": "Other", "block": None, "permitType": "GENERAL_COLD", "hazard": "GENERAL"},
+]
+WORK_TYPE_BY_CODE = {w["code"]: w for w in WORK_TYPES}
+GAS_TEST_REQUIRED = frozenset({"HOT_WORK", "CONFINED_SPACE"})
+GAS_TEST_PROMPTED = frozenset({"EXCAVATION"})
+HEIGHT_PASS_REQUIRED = frozenset({"WORK_AT_HEIGHT", "EOT_CRANE_GANTRY"})
+LOTO_ROWS_REQUIRED = frozenset({"ELECTRICAL_SHUTDOWN", "EOT_CRANE_GANTRY"})
+LOTO_ROWS_PROMPTED = frozenset({"CONFINED_SPACE"})
+# Most severe first: picks Permit.type, which keys the register, numbering and
+# competency. Same order as app.services.ptw_hazards._RISK_RANK.
+_TYPE_RANK = ["CONFINED_SPACE", "HOT_WORK", "WORK_AT_HEIGHT", "EXCAVATION", "ELECTRICAL_LOTO", "LIFTING", "GENERAL_COLD"]
+
+# ── SAFETY CHECKS (front, Yes / No / NA) ───────────────────────────────────
+# detail: a write-in on the line. detailWhen: which answer makes it required.
+SAFETY_CHECKS: list[dict[str, Any]] = [
+    {"code": "S1", "no": 1, "text": "HIRA/JSA has been carried out for this job & attached with this permit",
+     "detail": "HIRA/JSA Doc. No.", "detailWhen": "YES"},
+    {"code": "S2", "no": 2, "text": "Whether safe access to work location is provided?"},
+    {"code": "S3", "no": 3, "text": "Are all the potential hazards & control measures communicated to crews?"},
+    {"code": "S4", "no": 4, "text": "Have all the control measures been taken & are evident at work place?"},
+    {"code": "S5", "no": 5, "text": "Is Emergency Response Plan available at work location?"},
+    {"code": "S6", "no": 6, "text": "Are all the involved crews trained & authorised?"},
+    {"code": "S7", "no": 7, "text": "Have all required PPEs as per job been provided & are in good condition?",
+     "detail": "PPEs provided (please specify)", "detailWhen": "YES"},
+    {"code": "S8", "no": 8, "text": "Are all the involved equipment / machines inspected & in good condition?"},
+    {"code": "S9", "no": 9, "text": "Are all nearby fire equipment identified & in good condition?"},
+    {"code": "S10", "no": 10, "text": "Are all involved crews medically fit? (Height Pass valid for work at height)"},
+    {"code": "S11", "no": 11, "text": "Have all legal & other requirements involved been identified?",
+     "detail": "If no, please specify", "detailWhen": "NO", "noAllowed": True},
+    {"code": "S12", "no": 12, "text": "Gas test / atmosphere check done where required (hot work, confined space, excavation) and recorded below?"},
+    {"code": "S13", "no": 13, "text": "Checklist on the BACK side completed for every type of work ticked above?", "naAllowed": False},
+]
+SAFETY_CHECK_BY_CODE = {c["code"]: c for c in SAFETY_CHECKS}
+CHECK_ANSWERS = ("YES", "NO", "NA")
+
+# ── LOTO / ISOLATION ───────────────────────────────────────────────────────
+LOTO_CONTROL_TYPES = [
+    {"code": "ELECTRICAL", "label": "Electrical"},
+    {"code": "MECHANICAL", "label": "Mechanical"},
+    {"code": "PNEUMATIC", "label": "Pneumatic"},
+    {"code": "HYDRAULIC", "label": "Hydraulic"},
+    {"code": "FLUID", "label": "Process fluid / gas"},
+    {"code": "STEAM", "label": "Steam"},
+]
+LOTO_CONFIRMATION = ("I hereby confirm that above isolation & precautions have been taken, "
+                     "the equipment has been isolated.")
+
+# ── GAS TEST / ATMOSPHERE LOG ──────────────────────────────────────────────
+GAS_LIMITS = {
+    "o2Min": 19.5, "o2Max": 23.0,
+    "lelHotWorkMax": 0.0, "lelOtherMax": 5.0,
+}
+GAS_LIMITS_NOTE = ("Limits per IS 17893:2023 cl. 6.2 & Annex B-6.7: O2 min. 19.5 % (above 23 % = oxygen "
+                   "enrichment, hazardous); LEL zero for hot work, 5 % or less for entry without hot work; "
+                   "toxic gases below TLV. Activity-specific limits [JSL to validate].")
+# The form says "Below TLV of the gas (specify)" and gives no values. These are
+# the defaults the rest of the platform already uses (wizard-config.ts); the
+# tester can type the TLV that applies. [JSL to validate]
+TOXIC_GAS_DEFAULT_TLV_PPM = {"CO": 35.0, "H2S": 10.0, "SO2": 2.0, "NH3": 25.0, "CL2": 0.5}
+GAS_PHASES = ("BEFORE_ISSUE", "EXTENSION", "RETEST")
+
+# ── PERSONS ON THE JOB ─────────────────────────────────────────────────────
+PERSONS_HEADING = "PERSONS ON THE JOB / कार्य करने वाले व्यक्ति"
+PERSONS_NOTE = "Ht fit = medically fit for work at height"
+
+# ── DECLARATION ────────────────────────────────────────────────────────────
+DECLARATION = (
+    "I certify that I have read and verified this work permit. I am aware of all risks mentioned in HIRA/JSA. "
+    "I commit that I will adhere to all safety rules mentioned in the work permit as well as all control "
+    "measures mentioned in HIRA/JSA. I / We have read and understood all the work-related instructions and "
+    "precautions mentioned on the back side of this work permit, and ensure that they are followed "
+    "throughout the job."
+)
+SIGNATORIES = [
+    {"code": "receiver", "label": "Permit Receiver (Executor)"},
+    {"code": "issuer", "label": "Permit Issuer"},
+    {"code": "areaIncharge", "label": "Area In-charge"},
+]
+
+# ── PERMIT CLOSURE ─────────────────────────────────────────────────────────
+CLOSURE_HEADING = "PERMIT CLOSURE / कार्य समाप्ति"
+CLOSURE_ITEMS: list[dict[str, Any]] = [
+    {"code": "JOB_COMPLETED", "text": "Job completed"},
+    {"code": "TOOLS_REMOVED", "text": "Tools & material removed"},
+    {"code": "HOUSEKEEPING", "text": "Housekeeping done"},
+    {"code": "PERSONS_WITHDRAWN", "text": "Persons withdrawn"},
+    {"code": "GUARDS_REINSTATED", "text": "Guards reinstated", "naAllowed": True},
+    {"code": "LOTO_REMOVED", "text": "LOTO removed / re-energised by authorised person", "naAllowed": True},
+    {"code": "FINAL_INSPECTION", "text": "Final inspection done / area safe"},
+]
+CLOSURE_ITEM_CODES = [c["code"] for c in CLOSURE_ITEMS]
+
+# ── HANDOVER / EXTENSION ───────────────────────────────────────────────────
+HANDOVER_HEADING = "PERMIT HANDOVER / EXTENSION (Allowed 4 hours only, and only if the workers are the same.)"
+
+EMERGENCY_NOTE = ("EMERGENCY (fire alarm / siren): all permits stand cancelled. Stop work, make safe, go to "
+                  "assembly point; a fresh permit is needed.")
+EMERGENCY_CONTACTS = [
+    {"unit": "HRD", "numbers": ["2220", "2221", "9896095074"]},
+    {"unit": "CRD", "numbers": ["3419", "3240", "9896437855"]},
+]
+
+# ── BACK SIDE: PRECAUTIONS CHECKLIST ───────────────────────────────────────
+BACK_NOTE = ("Tick Done or NA for every item of each block that applies. ★ = critical: no work until done. "
+             "[V] = JSL to validate.")
+
+
+def _items(prefix: str, rows: list[tuple[str, bool, bool]]) -> list[dict[str, Any]]:
+    return [{"code": f"{prefix}{i}", "text": t, "critical": c, "validate": v} for i, (t, c, v) in enumerate(rows, 1)]
+
+
+BLOCKS: list[dict[str, Any]] = [
+    {"code": "A", "title": "GENERAL – ALL JOBS", "workTypes": "ALL", "items": _items("A", [
+        ("SOPs, WI & safety guidelines of the job followed at location", False, False),
+        ("HIRA/JSA done before start; control measures followed by crews", False, False),
+        ("Toolbox talk conducted before the start of work", False, False),
+        ("Required PPE provided and being worn by all crews", False, False),
+        ("All involved crews are trained & authorised for the activity", False, False),
+        ("Rescue arrangements in place and known to all crews", False, False),
+        ("Work supervised throughout by a competent supervisor", False, False),
+        ("Workplace inspected for existing hazards; area barricaded", False, False),
+        ("Any change / abnormality communicated to Permit Issuer", False, False),
+        ("Permit not for more than 8 hrs; entered in DPR, told to next shift", False, False),
+        ("Unsafe act / condition, near miss or injury reported; none hidden", False, False),
+    ])},
+    {"code": "B", "title": "HOT WORK", "workTypes": ["HOT_WORK"], "items": _items("B", [
+        ("Welding set, cables and holders sound; correctly earthed", True, False),
+        ("Fire extinguisher at site; fire watcher assigned", True, False),
+        ("Combustibles within 35 ft removed or covered", True, True),
+        ("Gas test done, LEL zero; recorded in gas test log", True, False),
+        ("Flammable / oil traps in nearby equipment and pipes checked", True, False),
+        ("Flashback arrestors on cutting set; cylinders upright and tied", True, False),
+        ("Sparks arrested; floor wetted / fire sheet; drains and openings covered", False, False),
+        ("Fire detectors / sprinklers status known; area watched 60 min after work", False, False),
+    ])},
+    {"code": "C", "title": "WORK AT HEIGHT", "workTypes": ["WORK_AT_HEIGHT"], "items": _items("C", [
+        ("Workers medically fit with valid Height Pass", True, False),
+        ("Scaffold / platform sound and tagged; ladder tied; safe access", True, False),
+        ("Full body harness, double lanyard, secure anchorage / lifeline", True, False),
+        ("Guard rail and toe board; fragile roof covered; edge protected", False, False),
+        ("Area below barricaded; no person below", True, False),
+        ("Tools tied or in bags; no throwing of material", True, False),
+        ("Weather OK (no rain / high wind); adequate lighting", False, False),
+        ("Nearby crane / machine off, stoppers placed; live lines made safe", False, False),
+        ("Rescue arrangement ready at work place", False, False),
+    ])},
+    {"code": "D", "title": "EXCAVATION", "workTypes": ["EXCAVATION"], "items": _items("D", [
+        ("Clearances for cables / pipes / utilities valid; live lines off", True, False),
+        ("Hand digging near underground utilities", True, False),
+        ("Barricade on all sides; warning signs; light at night", True, False),
+        ("Sloping / shoring / benching as per depth", True, True),
+        ("Safe entry and exit; ladder 1 m above ground", True, False),
+        ("Gas test before entry if gas possible; deep trench = confined space", False, True),
+        ("Spoil kept 1 m from edge; vehicles kept away with stop blocks", False, False),
+        ("Nearby structures protected; water inflow prevented", False, False),
+    ])},
+    {"code": "E", "title": "CONFINED SPACE ENTRY", "workTypes": ["CONFINED_SPACE"], "items": _items("E", [
+        ("Equipment isolated, blinded / disconnected; LOTO applied", True, False),
+        ("Space emptied and cleaned; entry danger board displayed", True, False),
+        ("Gas test O2, LEL, toxic before entry; retest", True, False),
+        ("Ventilation arranged; flameproof type for flammables", True, False),
+        ("Lighting 24 V flameproof; ELCB on electrics", True, False),
+        ("Entrants in harness with lifeline; respirator / SCBA as needed", True, False),
+        ("Standby attendant at entry throughout, no other duty", True, False),
+        ("Communication between entrants and attendant", True, False),
+        ("Rescue arrangement and retrieval equipment ready", True, False),
+        ("Entry / exit register kept; space confirmed empty before box-up", False, False),
+    ])},
+    {"code": "F", "title": "ELECTRICAL SHUTDOWN", "workTypes": ["ELECTRICAL_SHUTDOWN"], "items": _items("F", [
+        ("Equipment identified by name and tag no.; confirmed with area operator", True, False),
+        ("Job done only by authorised person", True, False),
+        ("Breaker racked out / fuse removed; back-feed isolated", True, False),
+        ("LOTO lock and tag on main switch; DANGER board displayed", True, False),
+        ("Absence of voltage proved with approved tester", True, False),
+        ("Line discharged; temporary earthing where required", False, False),
+        ("Rubber gloves / mat and insulated tools; no wet hands", False, False),
+        ('Concerned departments informed; "do not switch on" notice displayed', False, False),
+    ])},
+    {"code": "G", "title": "EOT CRANE GANTRY", "workTypes": ["EOT_CRANE_GANTRY"], "items": _items("G", [
+        ("Crane power and main supply (DSL) off at cabin; LOTO fitted", True, False),
+        ("Neighbouring crane and its supply off; strong stoppers both ends", True, False),
+        ("Only fixed crane ladder used; no climbing on columns / gantry", True, False),
+        ("Full body harness anchored; guard rails on platform", True, False),
+        ("Area below cordoned; no other agency working on crane", True, False),
+        ("Operators of all cranes in bay informed; communication set", False, False),
+        ("Tools / motor lowered with sound ropes, never thrown", False, False),
+        ("Rescue arrangement ready; Height Pass valid", False, False),
+    ])},
+    {"code": "H", "title": "LIFTING / SHIFTING & RIGGING", "workTypes": ["LIFTING_RIGGING"], "items": _items("H", [
+        ("Lifting plan prepared; certified tackles, SWL and test date displayed", False, False),
+        ("Ground and overhead power lines checked; path clear", False, False),
+        ("No person under suspended load; area barricaded", True, False),
+        ("Signaller / rigger assigned; communication established", False, False),
+    ])},
+    {"code": "I", "title": "COLD / GENERAL (SHOP FLOOR) WORK", "workTypes": ["COLD_WORK"], "items": _items("I", [
+        ("Machine stopped, isolated and locked; guards in place", True, False),
+        ("Safe access; housekeeping; no slip / trip hazard", False, False),
+        ("Vehicle / pedestrian movement and nearby operations controlled", False, False),
+        ("Tick matching type if height, excavation, hot or confined work involved", False, False),
+    ])},
+]
+BLOCK_BY_CODE = {b["code"]: b for b in BLOCKS}
+ITEM_BY_CODE = {i["code"]: (b["code"], i) for b in BLOCKS for i in b["items"]}
+BACK_ANSWERS = ("DONE", "NA")
+CHECKLIST_VERIFIERS = ["Permit Receiver (Executor)", "Permit Issuer", "Area In-charge", "Gas Tester (if required)"]
+
+
+def definition() -> dict[str, Any]:
+    """The whole form as JSON, for the web form, the scan review and print."""
+    return {
+        "code": FORMAT_CODE, "version": VERSION, "header": HEADER, "units": UNITS, "shifts": SHIFTS,
+        "maxHours": MAX_HOURS, "extensionMaxHours": EXTENSION_MAX_HOURS, "maxPersons": MAX_PERSONS,
+        "workTypes": WORK_TYPES, "gasTestRequired": sorted(GAS_TEST_REQUIRED),
+        "gasTestPrompted": sorted(GAS_TEST_PROMPTED), "heightPassRequired": sorted(HEIGHT_PASS_REQUIRED),
+        "lotoRowsRequired": sorted(LOTO_ROWS_REQUIRED),
+        "safetyChecks": SAFETY_CHECKS, "lotoControlTypes": LOTO_CONTROL_TYPES, "lotoConfirmation": LOTO_CONFIRMATION,
+        "gasLimits": GAS_LIMITS, "gasLimitsNote": GAS_LIMITS_NOTE, "toxicGasDefaultTlvPpm": TOXIC_GAS_DEFAULT_TLV_PPM,
+        "personsHeading": PERSONS_HEADING, "personsNote": PERSONS_NOTE,
+        "declaration": DECLARATION, "signatories": SIGNATORIES,
+        "closureHeading": CLOSURE_HEADING, "closureItems": CLOSURE_ITEMS,
+        "handoverHeading": HANDOVER_HEADING,
+        "emergencyNote": EMERGENCY_NOTE, "emergencyContacts": EMERGENCY_CONTACTS,
+        "backNote": BACK_NOTE, "blocks": BLOCKS, "checklistVerifiers": CHECKLIST_VERIFIERS,
+    }
+
+
+# ── derived facts ──────────────────────────────────────────────────────────
+def clean_work_types(codes: Any) -> list[str]:
+    out: list[str] = []
+    for c in codes if isinstance(codes, list) else []:
+        c = str(c).upper()
+        if c in WORK_TYPE_BY_CODE and c not in out:
+            out.append(c)
+    # Paper order, so the record reads like the form.
+    return [w["code"] for w in WORK_TYPES if w["code"] in out]
+
+
+def applicable_blocks(work_types: list[str]) -> list[str]:
+    """A always, then the block of every ticked type, in paper order."""
+    wanted = {"A"} | {WORK_TYPE_BY_CODE[w]["block"] for w in work_types if WORK_TYPE_BY_CODE[w]["block"]}
+    return [b["code"] for b in BLOCKS if b["code"] in wanted]
+
+
+def base_permit_type(work_types: list[str]) -> str:
+    types = {WORK_TYPE_BY_CODE[w]["permitType"] for w in work_types}
+    for t in _TYPE_RANK:
+        if t in types:
+            return t
+    return "GENERAL_COLD"
+
+
+def extra_hazards(work_types: list[str]) -> list[str]:
+    """Hazards beyond the base type's own (ptw_hazards vocabulary)."""
+    base = base_permit_type(work_types)
+    base_hazard = {"GENERAL_COLD": "GENERAL"}.get(base, base)
+    out: list[str] = []
+    for w in work_types:
+        h = WORK_TYPE_BY_CODE[w]["hazard"]
+        if h != base_hazard and h not in out:
+            out.append(h)
+    return out
+
+
+def gas_test_required(work_types: list[str]) -> bool:
+    return bool(set(work_types) & GAS_TEST_REQUIRED)
+
+
+def gas_test_applies(work_types: list[str], gas_rows: list[dict[str, Any]] | None = None) -> bool:
+    """Required for hot work / confined space; for excavation only once a reading is logged."""
+    return gas_test_required(work_types) or bool(set(work_types) & GAS_TEST_PROMPTED and gas_rows)
+
+
+def height_pass_required(work_types: list[str]) -> bool:
+    return bool(set(work_types) & HEIGHT_PASS_REQUIRED)
+
+
+def _num(v: Any) -> float | None:
+    if v is None or v == "":
+        return None
+    try:
+        return float(str(v).replace("%", "").replace("ppm", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class GasVerdict:
+    ok: bool
+    problems: list[str]
+
+
+def gas_row_verdict(row: dict[str, Any], *, hot_work: bool) -> GasVerdict:
+    """One gas log row against the IS 17893 limits printed on the form."""
+    probs: list[str] = []
+    o2, lel = _num(row.get("o2")), _num(row.get("lel"))
+    if o2 is None:
+        probs.append("O2 % not recorded")
+    elif o2 < GAS_LIMITS["o2Min"]:
+        probs.append(f"O2 {o2:g} % is below {GAS_LIMITS['o2Min']:g} % (oxygen deficient)")
+    elif o2 > GAS_LIMITS["o2Max"]:
+        probs.append(f"O2 {o2:g} % is above {GAS_LIMITS['o2Max']:g} % (oxygen enrichment)")
+    lel_max = GAS_LIMITS["lelHotWorkMax"] if hot_work else GAS_LIMITS["lelOtherMax"]
+    if lel is None:
+        probs.append("LEL % not recorded")
+    elif lel > lel_max:
+        probs.append(f"LEL {lel:g} % is above {lel_max:g} %" + (" (hot work needs zero)" if hot_work else ""))
+    ppm, tlv = _num(row.get("toxicPpm")), _num(row.get("toxicTlv"))
+    gas = (row.get("toxicGas") or "").strip()
+    if ppm is not None:
+        if tlv is None:
+            tlv = TOXIC_GAS_DEFAULT_TLV_PPM.get(gas.upper().replace(" ", ""))
+        if tlv is None:
+            probs.append(f"No TLV given for {gas or 'the toxic gas'}")
+        elif ppm >= tlv:
+            probs.append(f"{gas or 'Toxic gas'} {ppm:g} ppm is not below its TLV {tlv:g} ppm")
+    return GasVerdict(not probs, probs)
+
+
+def gas_readings_payload(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """Gas log row → PermitGasTestReading.readings (the platform's shape)."""
+    out = []
+    for key, param, unit in (("o2", "O2", "%"), ("lel", "LEL", "%")):
+        v = _num(row.get(key))
+        if v is not None:
+            out.append({"parameter": param, "value": v, "unit": unit})
+    v = _num(row.get("toxicPpm"))
+    if v is not None:
+        out.append({"parameter": (row.get("toxicGas") or "TOXIC").strip().upper()[:12], "value": v, "unit": "ppm"})
+    return out
+
+
+def gas_plan_parameters(work_types: list[str], gas_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    hot = "HOT_WORK" in work_types
+    params = [
+        {"parameter": "O2", "lowLimit": GAS_LIMITS["o2Min"], "highLimit": GAS_LIMITS["o2Max"], "unit": "%"},
+        {"parameter": "LEL", "lowLimit": 0.0, "highLimit": GAS_LIMITS["lelHotWorkMax"] if hot else GAS_LIMITS["lelOtherMax"], "unit": "%"},
+    ]
+    seen = set()
+    for r in gas_rows:
+        gas = (r.get("toxicGas") or "").strip().upper()
+        if not gas or gas in seen:
+            continue
+        seen.add(gas)
+        tlv = _num(r.get("toxicTlv")) or TOXIC_GAS_DEFAULT_TLV_PPM.get(gas.replace(" ", ""))
+        params.append({"parameter": gas[:12], "lowLimit": 0.0, "highLimit": tlv, "unit": "ppm"})
+    return params
+
+
+# ── record cleaning ────────────────────────────────────────────────────────
+def _s(v: Any, n: int = 500) -> str | None:
+    if v is None or isinstance(v, (dict, list)):
+        return None
+    s = re.sub(r"\s+", " ", str(v)).strip()
+    return s[:n] or None
+
+
+def _yn(v: Any) -> str | None:
+    s = (_s(v, 4) or "").upper()
+    return {"Y": "Y", "YES": "Y", "N": "N", "NO": "N"}.get(s)
+
+
+def clean_record(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Whatever the browser or the scan sends → the stored v1 shape. Unknown
+    keys and codes are dropped; nothing is invented."""
+    r = raw if isinstance(raw, dict) else {}
+    wt = clean_work_types(r.get("workTypes"))
+    checks = {}
+    for code, a in (r.get("safetyChecks") or {}).items() if isinstance(r.get("safetyChecks"), dict) else []:
+        if code not in SAFETY_CHECK_BY_CODE or not isinstance(a, dict):
+            continue
+        ans = (_s(a.get("answer"), 4) or "").upper()
+        checks[code] = {"answer": ans if ans in CHECK_ANSWERS else None, "detail": _s(a.get("detail"), 300)}
+    loto_in = r.get("loto") if isinstance(r.get("loto"), dict) else {}
+    rows = []
+    for x in (loto_in.get("rows") or [])[:MAX_LOTO_ROWS]:
+        if not isinstance(x, dict):
+            continue
+        control = _s(x.get("control"), 200)
+        if not control and not _s(x.get("lockNo"), 60):
+            continue
+        ctype = (_s(x.get("controlType"), 20) or "").upper()
+        rows.append({
+            "controlType": ctype if ctype in {c["code"] for c in LOTO_CONTROL_TYPES} else None,
+            "control": control, "lockNo": _s(x.get("lockNo"), 60), "tagged": _yn(x.get("tagged")),
+            "remarks": _s(x.get("remarks"), 300),
+        })
+    sheet = (_s(loto_in.get("sheetAttached"), 4) or "").upper()
+    gas = []
+    for g in (r.get("gasLog") or [])[:MAX_GAS_ROWS]:
+        if not isinstance(g, dict):
+            continue
+        row = {
+            "at": _s(g.get("at"), 32), "o2": _num(g.get("o2")), "lel": _num(g.get("lel")),
+            "toxicGas": _s(g.get("toxicGas"), 24), "toxicPpm": _num(g.get("toxicPpm")), "toxicTlv": _num(g.get("toxicTlv")),
+            "testerName": _s(g.get("testerName"), 120), "testerUserId": _s(g.get("testerUserId"), 64),
+            "phase": (_s(g.get("phase"), 16) or "BEFORE_ISSUE").upper(),
+        }
+        if row["phase"] not in GAS_PHASES:
+            row["phase"] = "BEFORE_ISSUE"
+        if row["o2"] is None and row["lel"] is None and row["toxicPpm"] is None:
+            continue
+        gas.append(row)
+    persons = []
+    for p in (r.get("persons") or [])[:MAX_PERSONS]:
+        if not isinstance(p, dict):
+            continue
+        name = _s(p.get("name"), 120)
+        if not name:
+            continue
+        persons.append({"name": name, "userId": _s(p.get("userId"), 64), "htFit": bool(p.get("htFit"))})
+    back: dict[str, dict[str, Any]] = {}
+    for bcode, answers in (r.get("backSide") or {}).items() if isinstance(r.get("backSide"), dict) else []:
+        if bcode not in BLOCK_BY_CODE or not isinstance(answers, dict):
+            continue
+        codes = {i["code"] for i in BLOCK_BY_CODE[bcode]["items"]}
+        block = {}
+        for icode, a in answers.items():
+            if icode not in codes or not isinstance(a, dict):
+                continue
+            ans = (_s(a.get("answer"), 4) or "").upper()
+            block[icode] = {"answer": ans if ans in BACK_ANSWERS else None, "remark": _s(a.get("remark"), 300)}
+        back[bcode] = block
+    shift = (_s(r.get("shift"), 2) or "").upper()
+    unit = (_s(r.get("unit"), 4) or "").upper()
+    return {
+        "workTypes": wt,
+        "otherWorkType": _s(r.get("otherWorkType"), 120) if "OTHER" in wt else None,
+        "unit": unit if unit in UNITS else None,
+        "shift": shift if shift in SHIFTS else None,
+        "safetyChecks": checks,
+        "loto": {"sheetAttached": sheet if sheet in ("YES", "NO") else None, "rows": rows},
+        "gasLog": gas,
+        "persons": persons,
+        "backSide": back,
+        "otherPrecautions": _s(r.get("otherPrecautions"), 2000),
+    }
+
+
+# ── the checks a record must pass ──────────────────────────────────────────
+@dataclass
+class Issue:
+    section: str
+    message: str
+    severity: str = "error"   # error = blocks a digital submit; warning = shown to the issuer
+
+    def as_dict(self) -> dict[str, str]:
+        return {"section": self.section, "message": self.message, "severity": self.severity}
+
+
+def _parse_local(s: Any) -> datetime | None:
+    if not s:
+        return None
+    if isinstance(s, datetime):
+        return s
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(str(s)[:19], fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def check_record(rec: dict[str, Any], *, valid_from: Any = None, valid_to: Any = None,
+                 location: str | None = None, work_description: str | None = None) -> list[Issue]:
+    """Every rule the paper states or implies. `rec` must be clean_record() output."""
+    out: list[Issue] = []
+    wt = rec.get("workTypes") or []
+    if not wt:
+        out.append(Issue("workType", "Tick at least one type of work."))
+    if "OTHER" in wt and not rec.get("otherWorkType"):
+        out.append(Issue("workType", "Write what the 'Other' type of work is."))
+
+    # Work description
+    a, b = _parse_local(valid_from), _parse_local(valid_to)
+    if a is None or b is None:
+        out.append(Issue("workDescription", "Set the date and time the permit runs from and to."))
+    elif b <= a:
+        out.append(Issue("workDescription", "The 'To' time must be after the 'From' time."))
+    elif (b - a).total_seconds() / 3600 > MAX_HOURS + 1e-6:
+        out.append(Issue("workDescription", f"A permit runs for at most {MAX_HOURS} hrs."))
+    if not rec.get("unit"):
+        out.append(Issue("workDescription", "Tick the unit (HRD or CRD)."))
+    if not rec.get("shift"):
+        out.append(Issue("workDescription", "Tick the shift (A, B or C)."))
+    if not (location or "").strip():
+        out.append(Issue("workDescription", "Write the location."))
+    if len((work_description or "").strip()) < 10:
+        out.append(Issue("workDescription", "Describe the work (at least 10 characters)."))
+
+    # Safety checks
+    checks = rec.get("safetyChecks") or {}
+    for c in SAFETY_CHECKS:
+        a_ = (checks.get(c["code"]) or {}).get("answer")
+        detail = (checks.get(c["code"]) or {}).get("detail")
+        n = c["no"]
+        if a_ is None:
+            out.append(Issue("safetyChecks", f"Safety check {n}: answer Yes, No or NA."))
+            continue
+        if a_ == "NO" and not c.get("noAllowed"):
+            out.append(Issue("safetyChecks", f"Safety check {n} is No. The control must be in place before the permit is raised."))
+        if a_ == "NA" and c.get("naAllowed") is False:
+            out.append(Issue("safetyChecks", f"Safety check {n} cannot be NA."))
+        if c.get("detail") and c.get("detailWhen") == a_ and not detail:
+            out.append(Issue("safetyChecks", f"Safety check {n}: fill in '{c['detail']}'."))
+        if c["code"] == "S11" and a_ == "NO":
+            out.append(Issue("safetyChecks", "Safety check 11 is No: the issuer must review the requirements written.", "warning"))
+    if gas_test_required(wt) and (checks.get("S12") or {}).get("answer") not in (None, "YES"):
+        out.append(Issue("safetyChecks", "Safety check 12 must be Yes: this type of work needs a gas test."))
+    if height_pass_required(wt) and (checks.get("S10") or {}).get("answer") not in (None, "YES"):
+        out.append(Issue("safetyChecks", "Safety check 10 must be Yes: work at height needs a valid Height Pass."))
+
+    # LOTO
+    rows = (rec.get("loto") or {}).get("rows") or []
+    need_rows = [WORK_TYPE_BY_CODE[w]["label"] for w in wt if w in LOTO_ROWS_REQUIRED]
+    if need_rows and not rows:
+        out.append(Issue("loto", f"{', '.join(need_rows)} needs the isolations listed in the LOTO table."))
+    elif not rows and set(wt) & LOTO_ROWS_PROMPTED:
+        out.append(Issue("loto", "Confined space entry: list the isolations / blinds in the LOTO table.", "warning"))
+    for i, r in enumerate(rows, 1):
+        if not r.get("control"):
+            out.append(Issue("loto", f"LOTO row {i}: name the control being isolated."))
+        if not r.get("lockNo"):
+            out.append(Issue("loto", f"LOTO row {i}: write the lock number."))
+        if r.get("tagged") != "Y":
+            out.append(Issue("loto", f"LOTO row {i}: the isolation must be tagged."))
+
+    # Gas log
+    gas = rec.get("gasLog") or []
+    hot = "HOT_WORK" in wt
+    before = [g for g in gas if g.get("phase") == "BEFORE_ISSUE"]
+    if gas_test_required(wt) and not before:
+        out.append(Issue("gasTest", "Record the gas test taken before issue."))
+    elif (set(wt) & GAS_TEST_PROMPTED) and not gas:
+        out.append(Issue("gasTest", "Excavation: record a gas test if gas is possible (deep trench = confined space).", "warning"))
+    for i, g in enumerate(gas, 1):
+        v = gas_row_verdict(g, hot_work=hot)
+        for p in v.problems:
+            out.append(Issue("gasTest", f"Gas test row {i}: {p}."))
+        if not g.get("testerName"):
+            out.append(Issue("gasTest", f"Gas test row {i}: name the gas tester."))
+
+    # Persons
+    persons = rec.get("persons") or []
+    if not persons:
+        out.append(Issue("persons", "List the persons on the job."))
+    if height_pass_required(wt):
+        unfit = [p["name"] for p in persons if not p.get("htFit")]
+        if unfit:
+            out.append(Issue("persons", f"Work at height: confirm Ht fit for {', '.join(unfit[:5])}{'…' if len(unfit) > 5 else ''}."))
+
+    # Back side
+    back = rec.get("backSide") or {}
+    for bcode in applicable_blocks(wt):
+        block = BLOCK_BY_CODE[bcode]
+        answers = back.get(bcode) or {}
+        missing = [i["code"] for i in block["items"] if not (answers.get(i["code"]) or {}).get("answer")]
+        if missing:
+            out.append(Issue("backSide", f"({bcode}) {block['title']}: tick Done or NA for {', '.join(missing)}."))
+        for i in block["items"]:
+            ans = answers.get(i["code"]) or {}
+            if i["critical"] and ans.get("answer") == "NA" and not ans.get("remark"):
+                out.append(Issue("backSide", f"{i['code']} is critical (★): give the reason it does not apply."))
+    if (checks.get("S13") or {}).get("answer") == "YES" and any(i.section == "backSide" and i.severity == "error" for i in out):
+        out.append(Issue("safetyChecks", "Safety check 13 says the back side is complete, but it is not."))
+    return out
+
+
+def errors(issues: list[Issue]) -> list[Issue]:
+    return [i for i in issues if i.severity == "error"]
+
+
+# ── closure and extension rules ────────────────────────────────────────────
+def closure_blocker(items: dict[str, Any] | None, *, outcome: str, has_loto: bool) -> str | None:
+    """The receiver's closure ticks (DONE / NA per item) before Work Completed."""
+    items = items or {}
+    missing, bad_na = [], []
+    for c in CLOSURE_ITEMS:
+        ans = str(items.get(c["code"]) or "").upper()
+        if ans not in ("DONE", "NA"):
+            missing.append(c["text"])
+            continue
+        if ans == "NA":
+            ok = (c.get("naAllowed") and (c["code"] != "LOTO_REMOVED" or not has_loto)) or (
+                c["code"] == "JOB_COMPLETED" and outcome != "COMPLETED")
+            if not ok:
+                bad_na.append(c["text"])
+    if missing:
+        return "Permit closure: tick " + "; ".join(missing) + "."
+    if bad_na:
+        return "Permit closure: these cannot be NA: " + "; ".join(bad_na) + "."
+    if outcome == "COMPLETED" and str(items.get("JOB_COMPLETED")).upper() != "DONE":
+        return "Permit closure: 'Job completed' must be ticked for a completed job."
+    return None
+
+
+def extension_blocker(*, original_valid_to: datetime, current_valid_to: datetime, new_valid_to: datetime,
+                      same_workers: bool, crew_changed: bool, gas_needed: bool, gas_retested: bool) -> str | None:
+    """'Allowed 4 hours only, and only if the workers are the same.' Gas re-test at every extension."""
+    if not same_workers:
+        return "An extension is allowed only if the workers are the same. Raise a fresh permit for a new crew."
+    if crew_changed:
+        return "The crew changed after the permit was issued, so it cannot be extended. Raise a fresh permit."
+    total_h = (new_valid_to - original_valid_to).total_seconds() / 3600
+    if total_h > EXTENSION_MAX_HOURS + 1e-6:
+        left = EXTENSION_MAX_HOURS - (current_valid_to - original_valid_to).total_seconds() / 3600
+        return (f"Extensions are allowed for {EXTENSION_MAX_HOURS} hours in total; "
+                f"{max(0.0, left):g} h is left on this permit.")
+    if gas_needed and not gas_retested:
+        return "Record a fresh gas test in the permit's gas test log before extending (needed at every extension)."
+    return None
+
+
+# ── paper permits: where a scanned permit starts ──────────────────────────
+def paper_stage(sig: dict[str, Any]) -> tuple[str, list[str]]:
+    """Signatures on the paper → where the digital permit starts (decided with the
+    client 2026-12-03: the digital permit mirrors what is signed)."""
+    def signed(k: str) -> bool:
+        return bool((sig.get(k) or {}).get("signed"))
+
+    notes: list[str] = []
+    closure = [signed("closureReceiver"), signed("closureIssuer"), signed("closureAreaIncharge")]
+    if any(closure):
+        if not (signed("issuer") and signed("areaIncharge")):
+            notes.append("The closure is signed but the declaration is not fully signed; the permit is treated as issued on paper.")
+        if all(closure):
+            return "CLOSED", notes
+        if closure[0] and closure[1]:
+            return "HANDBACK", notes
+        if closure[0]:
+            return "WORK_COMPLETED", notes
+        notes.append("The closure is signed by the issuer or area in-charge but not by the receiver; it is treated as not closed.")
+        return "ACTIVE", notes
+    if signed("issuer") and signed("areaIncharge"):
+        return "ACTIVE", notes
+    if signed("issuer"):
+        return "AREA_INCHARGE", notes
+    if signed("areaIncharge"):
+        notes.append("The Area In-charge signed but the Issuer did not; the Issuer approves in the tool first.")
+    return "ISSUER", notes
+
+
+STAGE_LABEL = {
+    "ISSUER": "Waiting for the Issuer to approve in the tool",
+    "AREA_INCHARGE": "Waiting for the Area In-charge to approve in the tool",
+    "ACTIVE": "Active (issued on paper)",
+    "WORK_COMPLETED": "Work completed (closure signed by the receiver on paper)",
+    "HANDBACK": "Handed back (closure signed by receiver and issuer on paper)",
+    "CLOSED": "Closed on paper",
+}

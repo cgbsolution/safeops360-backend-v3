@@ -238,7 +238,10 @@ async def certification_blocker(db: AsyncSession, permit: Permit) -> str | None:
     """
     verdict = await evaluate(db, permit.id)
     if verdict.complete:
-        return None
+        # A plant format (JSL Common Work Permit) carries its own checklist.
+        from app.services.ptw_formats.service import format_certification_blocker
+
+        return await format_certification_blocker(db, permit)
     return (
         f"{verdict.blocker}\n\n"
         "Open the permit → Hazard Annexures panel. Certifying this permit "

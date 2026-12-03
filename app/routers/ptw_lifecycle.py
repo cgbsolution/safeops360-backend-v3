@@ -322,6 +322,12 @@ async def declare_work_completed(
     blocker = await work_completion_blocker(db, permit)
     if blocker:
         raise HTTPException(status.HTTP_409_CONFLICT, blocker)
+    # Plant format (JSL): the paper's closure items, ticked by the receiver.
+    from app.services.ptw_formats import service as fmt  # noqa: PLC0415
+
+    form_blocker = await fmt.completion_blocker(db, permit, payload.formChecklist, payload.outcome.value)
+    if form_blocker:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, form_blocker)
     if not payload.isolationsRestored:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -375,6 +381,7 @@ async def declare_work_completed(
                 "Work Completed declared — suspension cycle closed."
             )
 
+    await fmt.save_closure_items(db, permit, payload.formChecklist)
     permit.workCompletedAt = now
     permit.workCompletedById = user.id
     permit.outcome = payload.outcome
@@ -553,7 +560,13 @@ async def handback_inspection(
     photos + GPS + signature. Closure approval cannot proceed without it."""
     permit = await _load_permit_or_403(db, permit_id, user, "PTW.UPDATE")
     role_codes = await get_user_role_codes(db, user.id)
-    if not any(r in _HANDBACK_ROLES for r in role_codes):
+    # A plant-format permit (JSL) is handed back by the issuer named on it,
+    # whatever their role code — the paper's closure is signed by that issuer.
+    from app.services.ptw_formats import service as fmt  # noqa: PLC0415
+
+    if not any(r in _HANDBACK_ROLES for r in role_codes) and not await fmt.is_named_format_issuer(
+        db, permit, user.id
+    ):
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             "Only Issuer / Safety Officer / Plant Head / HSE / Admin can "

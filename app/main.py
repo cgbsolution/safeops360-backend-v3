@@ -97,6 +97,7 @@ from app.routers import (
     ptw,
     ptw_active,
     ptw_cc,
+    ptw_formats,
     ptw_ops,
     ptw_impairments,
     ptw_annexures,
@@ -166,6 +167,8 @@ _ROUTERS = {
     "ptw_ops": ptw_ops,
     "ptw_impairments": ptw_impairments,
     "ptw_cc": ptw_cc,
+    # JSL Common Work Permit (plant formats): same "before ptw" rule.
+    "ptw_formats": ptw_formats,
     "ptw": ptw, "ptw_active": ptw_active, "ptw_lifecycle": ptw_lifecycle,
     "ptw_reports": ptw_reports,
     # Hazard annexures + precaution checklists. Same PTW licence module as the
