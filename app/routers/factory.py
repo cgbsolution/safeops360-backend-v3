@@ -40,6 +40,7 @@ from app.models.factory_ext import (
     HazardousMaterial,
     RegulatoryRegistration,
 )
+from app.models.plant import Plant
 from app.models.user import User
 from app.schemas import factory as S
 from app.services import factory as svc
@@ -192,6 +193,9 @@ async def list_profiles(
     if accessible is not None and not accessible:
         return S.FactoryProfileListResponse(items=[], total=0)
     stmt = select(FactoryProfile).where(FactoryProfile.isDeleted.is_(False))
+    # A factory whose plant is archived (Facilities → Plants) leaves the group
+    # dashboard with it; the profile itself is untouched and returns on restore.
+    stmt = stmt.where(FactoryProfile.siteId.not_in(select(Plant.id).where(Plant.archivedAt.is_not(None))))
     if accessible is not None:
         stmt = stmt.where(FactoryProfile.siteId.in_(accessible))
     if state:

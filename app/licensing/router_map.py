@@ -18,6 +18,10 @@ ROUTER_MODULE: dict[str, str | None] = {
     "auth": None,
     "users": None,
     "plants": None,
+    # Plant master data (create / edit / archive / areas / access). Core like
+    # `plants`: the screen lives under Facilities, but a tenant without the
+    # FACILITIES module must still be able to manage its own sites.
+    "plant_admin": None,
     "workflow": None,
     "workflow_definitions": None,
     "dashboard": None,

@@ -895,7 +895,12 @@ async def upload_attachment(
     upd = await can(db, user.id, "PTW.UPDATE", _ctx)
     if not upd.allowed:
         appr = await can(db, user.id, "PTW.APPROVE", _ctx)
-        if not appr.allowed:
+        # The workflow can hand a step to someone whose grant is department-scoped
+        # on a permit with no department (a JSL Area In-charge): their approval
+        # needs an onsite photo, so an open task on this permit lets them attach it.
+        from app.services.ptw_access import holds_permit_task  # noqa: PLC0415
+
+        if not appr.allowed and not await holds_permit_task(db, permit.id, user.id, open_only=True):
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN, upd.reason or "Access denied"
             )

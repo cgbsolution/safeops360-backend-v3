@@ -69,6 +69,7 @@ from app.routers import (
     scorecard,
     form_engine,
     plants,
+    plant_admin,
     programme,
     flra,
     hira,
@@ -231,6 +232,10 @@ _ROUTERS = {
     # licence context, and the token itself is the authorisation.
     "supplier_portal": supplier_portal,
     "factory": factory, "factory_ext": factory_ext, "devices": devices, "plants": plants,
+    # Facilities → Plants: the plant (= factory site) itself — create, edit,
+    # archive / delete, areas, departments, who can reach it. Same FACILITY.*
+    # permission codes as `factory`, so it is mounted ungated alongside it.
+    "plant_admin": plant_admin,
     "dashboard": dashboard, "licensing": licensing, "audit_log": audit_log, "jobs": jobs,
     # AI Insights engine (Stream A) — deterministic, airgap-safe insight layer
     # over the list screens. Mounted ungated (read-only, computed from records

@@ -31,6 +31,7 @@ router = APIRouter(prefix="/api/plants", tags=["plants"])
 @router.get("")
 async def list_plants(
     include_areas: bool = False,
+    include_archived: bool = False,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
@@ -48,6 +49,10 @@ async def list_plants(
         if not plants:
             return []
         stmt = stmt.where(Plant.id.in_(plants))
+    if not include_archived:
+        # Archived plants (Facilities → Plants) keep their records but are no
+        # longer offered for new work.
+        stmt = stmt.where(Plant.archivedAt.is_(None))
     stmt = stmt.order_by(Plant.name)
     rows = (await db.execute(stmt)).scalars().all()
 

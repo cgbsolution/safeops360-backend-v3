@@ -3684,7 +3684,9 @@ async def study_wizard_options(
             break
         accessible = sorted(set(accessible) | set(plants))
 
-    plants_q = select(Plant.id, Plant.code, Plant.name)
+    # Archived plants stay out of every picker this feeds (the page plant
+    # switcher included); their records remain reachable by direct link.
+    plants_q = select(Plant.id, Plant.code, Plant.name).where(Plant.archivedAt.is_(None))
     if accessible is not None:
         if not accessible:
             return {"plants": [], "departments": [], "areas": [], "users": [], "riskMatrices": []}

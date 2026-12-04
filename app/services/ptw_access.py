@@ -18,7 +18,11 @@ very permit they were supposed to acknowledge. The workflow had already handed
 them the task; being denied sight of the record is never the right answer.
 
 This mirrors the `_is_workflow_actor` fallback the Near Miss router already uses
-for exactly the same reason.
+for exactly the same reason — and, like it, whoever holds a workflow task on the
+permit may read it too. A plant format (JSL) names its Area In-charge only in
+the form record, and the workflow routes the Area In-charge approval and closure
+to them; without this a department-scoped Area In-charge was refused the very
+permit their inbox sent them to.
 
 Scope of the exemption, deliberately narrow:
   * READ-ish operations only. Write/approve operations keep running through
@@ -63,6 +67,26 @@ async def is_permit_party(db: AsyncSession, permit: Permit, user_id: str) -> boo
     return user_id in set(crew)
 
 
+OPEN_TASK_STATUSES = ("PENDING", "OVERDUE", "ESCALATED")
+
+
+async def holds_permit_task(db: AsyncSession, permit_id: str, user_id: str, *, open_only: bool = False) -> bool:
+    """True when the workflow has given this user a task on the permit (open or
+    done; only still-open tasks with open_only)."""
+    from app.models.workflow import WorkflowTask  # noqa: PLC0415
+
+    stmt = (
+        select(WorkflowTask.id)
+        .where(WorkflowTask.module == "PTW")
+        .where(WorkflowTask.recordId == permit_id)
+        .where(WorkflowTask.assignedToId == user_id)
+    )
+    if open_only:
+        stmt = stmt.where(WorkflowTask.status.in_(OPEN_TASK_STATUSES))
+    rows = (await db.execute(stmt.limit(1))).scalars().all()
+    return bool(rows)
+
+
 def permit_party_clause(user_id: str):
     """SQL counterpart of is_permit_party(), for register queries."""
     crew = select(PermitCrewMember.permitId).where(PermitCrewMember.userId == user_id)
@@ -91,7 +115,9 @@ async def check_permit_access(
     )
     if result.allowed:
         return True, None
-    if op in _PARTY_READ_OPS and await is_permit_party(db, permit, user.id):
+    if op in _PARTY_READ_OPS and (
+        await is_permit_party(db, permit, user.id) or await holds_permit_task(db, permit.id, user.id)
+    ):
         return True, None
     return False, result.reason
 
@@ -111,6 +137,7 @@ async def load_permit_or_403(
 
 __all__ = [
     "check_permit_access",
+    "holds_permit_task",
     "is_permit_party",
     "load_permit_or_403",
     "permit_party_clause",

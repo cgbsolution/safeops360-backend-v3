@@ -26,6 +26,12 @@ class Plant(Base, IdMixin):
     createdAt: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+    # Archive instead of delete (Facilities → Plants). An archived plant keeps
+    # every record but drops out of the plant pickers. Added by
+    # prisma/apply-plant-archive-ddl.ts — that DDL must run before this deploys,
+    # because every SELECT on Plant names these columns.
+    archivedAt: Mapped[datetime | None] = mapped_column(DateTime(timezone=False))
+    archivedById: Mapped[str | None] = mapped_column(String)
 
     users: Mapped[list[User]] = relationship(back_populates="plant")
     areas: Mapped[list[Area]] = relationship(back_populates="plant", cascade="all, delete-orphan")

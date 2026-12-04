@@ -381,3 +381,73 @@ def test_format_routes_mount_before_permit_detail():
     paths = [getattr(r, "path", "") for r in app.routes]
     assert paths.index("/api/ptw/formats/for-plant") < paths.index("/api/ptw/{permit_id}")
     assert "/api/ptw/{permit_id}/form" in paths
+
+
+# ── service: database times vs times typed on the form ─────────────────────
+# Permit columns are TIMESTAMP(3) holding UTC and come back without an offset.
+# Times typed on the form are plant-local strings. Mixing the two used to raise
+# "can't compare offset-naive and offset-aware datetimes" (the permit page lost the
+# JSL panel and the Issuer's approval failed) or shift times by 5½ hours.
+
+def test_db_times_are_utc_and_typed_times_are_plant_time():
+    from app.services.ptw_formats import service as fmt
+
+    db_value = datetime(2026, 12, 3, 3, 30)                      # what Postgres returns for 09:00 IST
+    assert fmt._db(db_value) == datetime(2026, 12, 3, 9, 0, tzinfo=IST)
+    assert fmt.parse_dt("2026-12-03T09:00") == datetime(2026, 12, 3, 9, 0, tzinfo=IST)
+    assert fmt._iso(db_value) == "2026-12-03T03:30:00+00:00"   # an offset, so the browser shows 09:00
+    assert fmt._iso(T0) == T0.isoformat()
+    assert fmt._db(None) is None and fmt._iso(None) is None
+
+
+async def test_certification_check_accepts_database_times(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services.ptw_formats import service as fmt
+
+    rec = _record(["HOT_WORK"])
+    row = SimpleNamespace(formatCode=jsl_cwp.FORMAT_CODE, data={**rec, "originalValidTo": "2026-12-03T17:00:00+05:30"})
+
+    async def load_record(db, permit_id):
+        return row
+
+    monkeypatch.setattr(fmt, "load_record", load_record)
+    permit = SimpleNamespace(id="p1", validFrom=datetime(2026, 12, 3, 3, 30), validTo=datetime(2026, 12, 3, 11, 30),
+                             specificLocation="HRD Roughing Mill", location=None,
+                             scopeOfWork="Welding repair of the guard bracket")
+    assert await fmt.format_certification_blocker(None, permit) is None
+
+    permit.validTo = datetime(2026, 12, 3, 13, 30)   # 19:00 IST, original To missing: 10 h > 8 h
+    row.data = rec
+    msg = await fmt.format_certification_blocker(None, permit)
+    assert msg and "at most 8 hrs" in msg
+
+
+def test_every_workflow_call_passes_the_session():
+    """workflow_engine.initiate / initiate_at take the session first; the paper import once left it out."""
+    import ast
+    import inspect
+
+    from app.services.ptw_formats import service as fmt
+
+    calls = [n for n in ast.walk(ast.parse(inspect.getsource(fmt)))
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and isinstance(n.func.value, ast.Name) and n.func.value.id == "workflow_engine"
+             and n.func.attr in ("initiate", "initiate_at")]
+    assert len(calls) >= 3
+    for c in calls:
+        assert c.args and isinstance(c.args[0], ast.Name) and c.args[0].id == "db", ast.unparse(c)
+
+
+def test_gas_readings_take_their_date_from_the_permit():
+    from app.services.ptw_formats import service as fmt
+
+    rows = [{"at": "2026-12-24T08:30"}, {"at": "2026-12-04T13:10"}, {"at": None}]
+    fmt.rebase_gas_dates(rows, datetime(2026, 12, 4, 9, 0, tzinfo=IST))
+    assert [r["at"] for r in rows] == ["2026-12-04T08:30", "2026-12-04T13:10", None]
+
+    night = [{"at": "2026-12-04T21:40"}, {"at": "2026-12-04T02:15"}]   # permit 22:00 -> 06:00
+    fmt.rebase_gas_dates(night, datetime(2026, 12, 4, 22, 0, tzinfo=IST))
+    assert [r["at"] for r in night] == ["2026-12-04T21:40", "2026-12-05T02:15"]
+
+    fmt.rebase_gas_dates(rows, None)   # no From yet: left alone

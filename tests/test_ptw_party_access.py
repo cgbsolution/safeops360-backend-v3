@@ -122,3 +122,68 @@ async def test_rbac_still_decides_when_it_allows(monkeypatch):
     )
     assert allowed is True
     assert reason is None
+
+
+class _TaskDb:
+    """Crew lookup finds nobody; the workflow-task lookup finds the given assignees."""
+
+    def __init__(self, assignees: list[str]):
+        self.assignees = assignees
+        self.uid = None
+
+    async def execute(self, stmt):
+        text = str(stmt)
+        rows = ["task1"] if ("WorkflowTask" in text and self.uid in self.assignees) else []
+
+        class _Result:
+            def scalars(self_inner):
+                return SimpleNamespace(all=lambda: rows)
+
+        return _Result()
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_assignee_can_read_the_permit(deny_everything):
+    # JSL: the Area In-charge is named only in the form record; the workflow
+    # hands them the Area In-charge approval, so they must be able to open it.
+    db = _TaskDb(assignees=["user-area-incharge"])
+    db.uid = "user-area-incharge"
+    allowed, reason = await ptw_access.check_permit_access(db, PERMIT, _user("user-area-incharge"), "PTW.READ")
+    assert allowed is True, reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["PTW.UPDATE", "PTW.APPROVE", "PTW.EXECUTE", "PTW.DELETE"])
+async def test_a_workflow_assignee_gains_no_write_through_this_rule(deny_everything, op):
+    db = _TaskDb(assignees=["user-area-incharge"])
+    db.uid = "user-area-incharge"
+    allowed, _ = await ptw_access.check_permit_access(db, PERMIT, _user("user-area-incharge"), op)
+    assert allowed is False
+
+
+@pytest.mark.asyncio
+async def test_someone_without_a_task_is_still_refused(deny_everything):
+    db = _TaskDb(assignees=["user-area-incharge"])
+    db.uid = "user-nobody"
+    allowed, _ = await ptw_access.check_permit_access(db, PERMIT, _user("user-nobody"), "PTW.READ")
+    assert allowed is False
+
+
+@pytest.mark.asyncio
+async def test_open_only_looks_at_open_tasks():
+    seen = {}
+
+    class _Db:
+        async def execute(self, stmt):
+            seen["sql"] = str(stmt)
+
+            class _Result:
+                def scalars(self_inner):
+                    return SimpleNamespace(all=lambda: [])
+
+            return _Result()
+
+    assert await ptw_access.holds_permit_task(_Db(), "permit1", "u1", open_only=True) is False
+    assert "status IN" in seen["sql"]
+    assert await ptw_access.holds_permit_task(_Db(), "permit1", "u1") is False
+    assert "status IN" not in seen["sql"]

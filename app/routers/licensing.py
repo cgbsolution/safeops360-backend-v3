@@ -318,7 +318,9 @@ async def factory_matrix(
         for c in sorted(state.enabled_module_set)
         if c not in CORE_MODULE_CODES and c in MODULE_REGISTRY
     ]
-    plants = (await db.execute(select(Plant).order_by(Plant.name))).scalars().all()
+    plants = (
+        await db.execute(select(Plant).where(Plant.archivedAt.is_(None)).order_by(Plant.name))
+    ).scalars().all()
     overrides = await factory_entitlements.load_all(db)
     by_plant: dict[str, dict[str, dict]] = {}
     for o in overrides:

@@ -115,9 +115,18 @@ async def readiness(db: AsyncSession) -> dict[str, Any]:
 
 # ── helpers ────────────────────────────────────────────────────────────────
 def _aware(dt: datetime | None) -> datetime | None:
+    """For times typed on the form (plant-local strings): no offset = plant time."""
     if dt is None:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=LOCAL_TZ)
+
+
+def _db(dt: datetime | None) -> datetime | None:
+    """For times read from the database: the columns are TIMESTAMP(3) holding UTC, read back
+    without an offset (the rest of the backend reads them the same way, e.g. ptw_cc.as_utc)."""
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def parse_dt(v: Any) -> datetime | None:
@@ -139,7 +148,7 @@ def parse_dt(v: Any) -> datetime | None:
 
 
 def _iso(dt: datetime | None) -> str | None:
-    return dt.isoformat() if dt else None
+    return _db(dt).isoformat() if dt else None
 
 
 async def _user_names(db: AsyncSession, ids: list[str | None]) -> dict[str, str]:
@@ -274,6 +283,25 @@ async def _add_gas_rows(db: AsyncSession, permit: Permit, rows: list[dict[str, A
         ))
 
 
+def rebase_gas_dates(gas_log: list[dict[str, Any]], valid_from: datetime | None) -> None:
+    """The paper's gas log has a Time column only, so a reading's date follows the permit:
+    of the day before, the same day and the day after the permit's From date, the one that puts
+    the reading closest to From (a night permit's after-midnight re-test lands on the next day).
+    A date guessed by the scan, or left over after From was corrected, is replaced."""
+    if not valid_from:
+        return
+    start = valid_from.astimezone(LOCAL_TZ).replace(tzinfo=None)
+    for g in gas_log:
+        at = str(g.get("at") or "")
+        try:
+            hh, mm = int(at[11:13]), int(at[14:16])
+        except ValueError:
+            continue
+        cands = [datetime.combine(start.date() + timedelta(days=d), datetime.min.time()).replace(hour=hh, minute=mm)
+                 for d in (-1, 0, 1)]
+        g["at"] = min(cands, key=lambda c: abs((c - start).total_seconds())).strftime("%Y-%m-%dT%H:%M")
+
+
 def _gas_rows_for_db(rec: dict[str, Any]) -> list[dict[str, Any]]:
     hot = "HOT_WORK" in rec["workTypes"]
     return [{**g, "_hot": hot} for g in rec["gasLog"]]
@@ -293,6 +321,7 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
 
     rec = jsl_cwp.clean_record(body.get("record"))
     vf, vt = parse_dt(body.get("validFrom")), parse_dt(body.get("validTo"))
+    rebase_gas_dates(rec["gasLog"], vf)
     issues = jsl_cwp.check_record(rec, valid_from=vf, valid_to=vt, location=body.get("location"),
                                   work_description=body.get("workDescription"))
     if not body.get("areaId"):
@@ -366,6 +395,7 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
 
     rec = jsl_cwp.clean_record(body.get("record"))
     vf, vt = parse_dt(body.get("validFrom")), parse_dt(body.get("validTo"))
+    rebase_gas_dates(rec["gasLog"], vf)
     if vf is None or vt is None or vt <= vf:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Check the permit's From and To date and time.")
     receiver_id, issuer_id, aic_id = body.get("receiverId"), body.get("issuerId"), body.get("areaInchargeId")
@@ -462,10 +492,10 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
                   record_title=permit.scopeOfWork[:120], record_data=record_data, initiator_id=user.id,
                   plant_id=permit.plantId)
     if stage == "ISSUER":
-        await workflow_engine.initiate(**common)
+        await workflow_engine.initiate(db, **common)
     else:
         start = {"AREA_INCHARGE": AREA_STEP, "CLOSED": None}.get(stage, CLOSE_STEP)
-        await workflow_engine.initiate_at(**common, start_step_name=start, passed_step_comment=comment)
+        await workflow_engine.initiate_at(db, **common, start_step_name=start, passed_step_comment=comment)
         await _apply_paper_state(db, permit, stage, signatures, closure_items, comment, user.id,
                                  issuer_id=issuer_id, aic_id=aic_id, receiver_id=receiver_id)
     await db.flush()
@@ -478,7 +508,7 @@ async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs:
                              closure_items: dict[str, str], comment: str, user_id: str, *,
                              issuer_id: str, aic_id: str, receiver_id: str) -> None:
     def at(key: str) -> datetime:
-        return parse_dt((sigs.get(key) or {}).get("at")) or permit.validFrom
+        return parse_dt((sigs.get(key) or {}).get("at")) or _db(permit.validFrom)
 
     issuer_at, aic_at = at("issuer"), at("areaIncharge")
     db.add(PermitApproval(permitId=permit.id, step="ISSUER", approverId=issuer_id, decision="APPROVED",
@@ -504,7 +534,7 @@ async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs:
             iso.isolationVerifiedById = user_id
     if stage == "ACTIVE":
         return
-    done_at = parse_dt((sigs.get("closureReceiver") or {}).get("at")) or min(permit.validTo, datetime.now(timezone.utc))
+    done_at = parse_dt((sigs.get("closureReceiver") or {}).get("at")) or min(_db(permit.validTo), datetime.now(timezone.utc))
     permit.workCompletedAt = permit.returnedAt = done_at
     permit.workCompletedById = permit.returnedById = receiver_id
     permit.outcome = (PermitOutcome.COMPLETED if closure_items.get("JOB_COMPLETED", "DONE") == "DONE"
@@ -570,23 +600,23 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
     handover = list(data.get("handover") or [])
     # Each extension runs from where the validity stood when it was asked for:
     # the original To, moved on by every extension approved before it.
-    prev_end = _aware(parse_dt(data.get("originalValidTo"))) or _aware(permit.validTo)
+    prev_end = parse_dt(data.get("originalValidTo")) or _db(permit.validTo)
 
     def hhmm(dt: datetime | None) -> str | None:
-        return _aware(dt).astimezone(LOCAL_TZ).strftime("%H:%M") if dt else None
+        return _db(dt).astimezone(LOCAL_TZ).strftime("%H:%M") if dt else None
 
     for e in extensions:
         handover.append({
-            "date": _aware(e.requestedAt).astimezone(LOCAL_TZ).strftime("%d/%m/%Y") if e.requestedAt else None,
+            "date": _db(e.requestedAt).astimezone(LOCAL_TZ).strftime("%d/%m/%Y") if e.requestedAt else None,
             "timeFrom": hhmm(prev_end),
             "timeTo": hhmm(e.newValidTo),
             "receiverName": names.get(e.requestedById), "issuerName": names.get(e.approvedById),
             "status": e.status, "reason": e.reason, "source": "DIGITAL",
         })
         if e.status == "APPROVED" and e.newValidTo:
-            prev_end = _aware(e.newValidTo)
+            prev_end = _db(e.newValidTo)
     clean = jsl_cwp.clean_record(data)
-    issues = jsl_cwp.check_record(clean, valid_from=permit.validFrom, valid_to=_aware(parse_dt(data.get("originalValidTo"))) or permit.validTo,
+    issues = jsl_cwp.check_record(clean, valid_from=_db(permit.validFrom), valid_to=parse_dt(data.get("originalValidTo")) or _db(permit.validTo),
                                   location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork)
     return {
         "format": rec_row.formatCode, "version": rec_row.formatVersion, "source": rec_row.source,
@@ -650,7 +680,7 @@ async def format_certification_blocker(db: AsyncSession, permit: Permit) -> str 
     data = rec.data or {}
     clean = jsl_cwp.clean_record(data)
     issues = jsl_cwp.errors(jsl_cwp.check_record(
-        clean, valid_from=permit.validFrom, valid_to=parse_dt(data.get("originalValidTo")) or permit.validTo,
+        clean, valid_from=_db(permit.validFrom), valid_to=parse_dt(data.get("originalValidTo")) or _db(permit.validTo),
         location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork))
     if not issues:
         return None
@@ -692,10 +722,10 @@ async def extension_blocker_for(db: AsyncSession, permit: Permit, new_valid_to: 
     if rec is None or rec.formatCode != jsl_cwp.FORMAT_CODE:
         return None
     data = rec.data or {}
-    original = parse_dt(data.get("originalValidTo")) or permit.validTo
+    original = parse_dt(data.get("originalValidTo")) or _db(permit.validTo)
     crew = (await db.execute(select(PermitCrewMember).where(PermitCrewMember.permitId == permit.id))).scalars().all()
     since = permit.activatedAt or permit.issuedAt
-    crew_changed = any(c.removedAt is not None or (since and c.addedAt and _aware(c.addedAt) > _aware(since) + timedelta(minutes=5))
+    crew_changed = any(c.removedAt is not None or (since and c.addedAt and _db(c.addedAt) > _db(since) + timedelta(minutes=5))
                        for c in crew)
     gas_needed = jsl_cwp.gas_test_applies(data.get("workTypes") or [], data.get("gasLog") or [])
     recent = (await db.execute(
@@ -704,6 +734,6 @@ async def extension_blocker_for(db: AsyncSession, permit: Permit, new_valid_to: 
         .where(PermitGasTestReading.isExceedance.is_(False)).limit(1)
     )).scalar_one_or_none()
     return jsl_cwp.extension_blocker(
-        original_valid_to=_aware(original), current_valid_to=_aware(permit.validTo), new_valid_to=_aware(new_valid_to),
+        original_valid_to=original, current_valid_to=_db(permit.validTo), new_valid_to=_db(new_valid_to),
         same_workers=bool(same_workers), crew_changed=crew_changed, gas_needed=gas_needed, gas_retested=recent is not None,
     )
