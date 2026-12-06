@@ -474,7 +474,11 @@ async def decide_extension(
     ext.status = payload.decision
 
     if payload.decision == "APPROVED":
-        permit.validTo = ext.newValidTo
+        # Read back from a timestamp column the value is zone-less UTC. Written as is into a
+        # timezone-aware column, asyncpg reads it as the SERVER's local time: on a server set to
+        # IST the permit's end moved 5.5 h early. Say it is UTC.
+        new_to = ext.newValidTo if ext.newValidTo.tzinfo else ext.newValidTo.replace(tzinfo=timezone.utc)
+        permit.validTo = new_to
         # Daily Brief outbox: an approved extension is a permit modification
         from app.services import events as domain_events
         domain_events.emit(

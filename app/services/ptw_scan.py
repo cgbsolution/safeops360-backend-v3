@@ -41,6 +41,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import NOT_BLURRED, attested as face_blur_attested
 from app.services.ai.capture_providers import _shrink_image, _sniff_image_type
 from app.services.copilot.ptw_draft import PPE_CATALOG, PtwDraftPatch  # read-only import
 
@@ -158,6 +159,8 @@ def decode_files(files: list[dict[str, Any]]) -> list[ScanFile]:
         mt = _sniff_image_type(raw)
         if mt not in ("image/jpeg", "image/png", "image/webp"):
             raise ScanError(f"{name} is not a JPEG, PNG, WebP or PDF file.")
+        if not face_blur_attested():  # DPDP: a photo reaches the AI only face-blurred
+            raise ScanError(NOT_BLURRED)
         if len(raw) > MAX_IMAGE_BYTES:
             raise ScanError(f"{name} is larger than {MAX_IMAGE_BYTES // 1024 // 1024} MB.")
         out.append(ScanFile(name, mt, raw))
@@ -235,14 +238,49 @@ async def _call(client: Any, model: str, content: list[dict[str, Any]], timeout:
         model=model, max_tokens=max_tokens, system=system,
         messages=[{"role": "user", "content": content}],
     )
+    if getattr(msg, "stop_reason", None) == "max_tokens":
+        log.warning("ptw scan: reply cut off at max_tokens=%s", max_tokens)
     return _response_text(msg), getattr(msg, "usage", None)
+
+
+def _retryable(e: Exception) -> bool:
+    """Busy / rate-limited / dropped: worth one more try. A timeout is not (it would double the wait)."""
+    try:
+        import anthropic  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        return False
+    if isinstance(e, anthropic.APITimeoutError):
+        return False
+    if isinstance(e, anthropic.APIConnectionError):
+        return True
+    if isinstance(e, anthropic.APIStatusError):
+        return e.status_code in (408, 409, 429) or e.status_code >= 500
+    return False
+
+
+async def _call_retrying(client: Any, model: str, content: list[dict[str, Any]], timeout: float,
+                         system: str, max_tokens: int, attempts: int) -> tuple[str, Any]:
+    for n in range(max(1, attempts)):
+        try:
+            return await _call(client, model, content, timeout, system, max_tokens)
+        except Exception as e:  # noqa: BLE001
+            if n + 1 >= attempts or not _retryable(e):
+                raise
+            log.warning("ptw scan: model call failed (%s); retrying", type(e).__name__)
+            await asyncio.sleep(1.5)
+    raise RuntimeError("unreachable")  # pragma: no cover
 
 
 async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
                   system: str = EXTRACTION_SYSTEM, max_tokens: int = MAX_TOKENS,
-                  label: str = "ptw scan") -> tuple[dict[str, Any], str]:
+                  label: str = "ptw scan", labels: list[str] | None = None,
+                  timeout_s: float | None = None, attempts: int = 1) -> tuple[dict[str, Any], str]:
     """Run the model. Returns (parsed JSON, method). Raises ScanError on failure.
-    `system` / `max_tokens` let a plant format read its own form (ptw_formats/jsl_scan.py)."""
+    `system` / `max_tokens` let a plant format read its own form (ptw_formats/jsl_scan.py).
+    `labels[i]`, when given, is a text line sent just before image i (e.g. "Photo 1, top half").
+    `timeout_s` per call (default CALL_TIMEOUT_S); `attempts` > 1 retries a call the AI service
+    refused or dropped (busy, rate-limited, connection reset), never one that timed out."""
+    call_timeout = timeout_s or CALL_TIMEOUT_S
     from app.core.config import get_settings  # noqa: PLC0415
     from app.services.ai.anthropic_client import _get_client  # noqa: PLC0415
 
@@ -262,11 +300,11 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
         doc = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                                   "data": base64.b64encode(files[0].data).decode()}}
         try:
-            raw, usage = await _call(client, model, [doc, ctx], CALL_TIMEOUT_S, system, max_tokens)
+            raw, usage = await _call_retrying(client, model, [doc, ctx], call_timeout, system, max_tokens, attempts)
         except Exception as e:  # noqa: BLE001
             err = e
         if err is not None or parse_model_json(raw) is None:
-            left = 24.0 - (time.monotonic() - started)
+            left = call_timeout + 4.0 - (time.monotonic() - started)
             text = pdf_text(files[0].data)
             log.warning("ptw scan: document read failed (%s); text fallback %s, %.1fs left",
                         err or "unparseable reply", "available" if text else "empty", left)
@@ -281,9 +319,13 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
             except Exception as e:  # noqa: BLE001
                 err = e
     else:
-        blocks = [image_block(f) for f in files]
+        blocks = []
+        for i, f in enumerate(files):
+            if labels and i < len(labels) and labels[i]:
+                blocks.append({"type": "text", "text": labels[i]})
+            blocks.append(image_block(f))
         try:
-            raw, usage = await _call(client, model, [*blocks, ctx], CALL_TIMEOUT_S, system, max_tokens)
+            raw, usage = await _call_retrying(client, model, [*blocks, ctx], call_timeout, system, max_tokens, attempts)
         except Exception as e:  # noqa: BLE001
             err = e
     latency_ms = int((time.monotonic() - started) * 1000)

@@ -17,6 +17,8 @@ from typing import Any
 
 from fastapi import HTTPException, status
 
+from app.core.face_blur import require_face_blur
+
 MAX_PHOTOS = 3
 # base64 characters per photo / per turn. The browser sends ~1600 px JPEGs
 # (typically 150-600 KB), and the whole request must stay under the 4.5 MB
@@ -36,9 +38,11 @@ def validate_photos(raw: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """Check and normalise the request's photos. Returns Anthropic image blocks.
 
     Raises 400 for a malformed photo and 413 when there are too many or they
-    are too large, before any turn starts."""
+    are too large, before any turn starts. 422 when the browser didn't say it
+    face-blurred them (DPDP: a face never reaches the model unblurred)."""
     if not raw:
         return []
+    require_face_blur(mime="image/jpeg")
     if len(raw) > MAX_PHOTOS:
         raise HTTPException(413, f"Attach at most {MAX_PHOTOS} photos to one message.")
     blocks: list[dict[str, Any]] = []

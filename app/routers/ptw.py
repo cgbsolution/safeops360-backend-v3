@@ -967,7 +967,9 @@ async def resume_permit(
         raise HTTPException(status.HTTP_403_FORBIDDEN, result.reason or "Access denied")
     if permit.status != PermitStatus.SUSPENDED:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Only SUSPENDED permits can be resumed (current: {permit.status.value}).")
-    if permit.validTo.timestamp() < datetime.now(timezone.utc).timestamp():
+    # Stored times come back zone-less UTC; .timestamp() on a naive value would use the server's zone.
+    valid_to = permit.validTo if permit.validTo.tzinfo else permit.validTo.replace(tzinfo=timezone.utc)
+    if valid_to < datetime.now(timezone.utc):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Validity window has expired. Request an extension before resuming.")
 
     # Closed-loop rebuild: resumption is a lifecycle action → field evidence.

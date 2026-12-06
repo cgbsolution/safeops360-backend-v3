@@ -26,7 +26,7 @@ This is the single source of truth used by:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,6 +63,14 @@ class PtwActivationGateStatus:
     isolations_total: int = 0
     crew_ppe_issues: list[str] = field(default_factory=list)
     crew_ppe_warnings: list[str] = field(default_factory=list)
+
+
+# Messages are read on the plant floor: show the plant's clock, not UTC.
+_LOCAL_TZ = timezone(timedelta(minutes=330))
+
+
+def _local_text(dt: datetime) -> str:
+    return dt.astimezone(_LOCAL_TZ).strftime("%d %b %Y %H:%M IST")
 
 
 def _utc_aware(dt: datetime | None) -> datetime | None:
@@ -130,7 +138,7 @@ async def can_ptw_transition_to_active(
         status.blockers.append(
             GateBlocker(
                 code="PERMIT_EXPIRED",
-                message=f"Validity ended on {valid_to.strftime('%d %b %Y %H:%M UTC')}. Extend before activation.",
+                message=f"Validity ended on {_local_text(valid_to)}. Extend before activation.",
             )
         )
 

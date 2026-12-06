@@ -7,6 +7,7 @@ must NEVER be exposed to the browser.
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from supabase import Client, create_client
 
 from app.core.config import get_settings
+from app.core.face_blur import require_face_blur
 
 settings = get_settings()
 
@@ -88,10 +90,29 @@ def build_evidence_storage_path(
     return f"evidence/{safe_type}/{entity_id}/{category.lower()}/{short_id}-{safe}"
 
 
+_log = logging.getLogger("safeops360.storage")
+
+
+def storage_error_message(e: BaseException) -> str:
+    """What a user is told when the storage service fails. The raw error (bucket,
+    path, the provider's response) is logged, never shown."""
+    _log.warning("storage call failed: %s", e)
+    raw = str(e).lower()
+    if "quota" in raw or "402" in raw or "payment required" in raw:
+        return ("Photo storage is unavailable: the storage plan's limit has been reached, so the photo was "
+                "not saved. Tell your administrator.")
+    return "Photo storage could not be reached, so the photo was not saved. Try again in a minute."
+
+
 def create_signed_upload_url(storage_path: str) -> dict[str, str]:
     """60-second window for the browser to PUT directly. Defensive against
     different supabase-py versions that have used `signed_url` (snake_case)
-    vs `signedURL` (camelCase) for the response key."""
+    vs `signedURL` (camelCase) for the response key.
+
+    DPDP backstop: an image path is refused unless the request says its faces were blurred on the
+    device (app/core/face_blur.py). Routes check first so the user gets a clean 422; this catches a
+    route that forgets (it surfaces through the route's own storage-error handler)."""
+    require_face_blur(storage_path)
     client = _get_client()
     try:
         res = client.storage.from_(settings.supabase_incident_bucket).create_signed_upload_url(storage_path)
@@ -149,11 +170,15 @@ def download_object(storage_path: str) -> bytes:
         raise RuntimeError(f"Supabase download failed for path '{storage_path}': {e}") from e
 
 
-def upload_object(storage_path: str, data: bytes, content_type: str) -> None:
+def upload_object(storage_path: str, data: bytes, content_type: str, *, face_blur: str | None = None) -> None:
     """Server-side upload (chunked-upload assembly path — Guided Field Capture).
     The browser normally PUTs to a signed URL; here the backend has already
     assembled the bytes, so it pushes directly with the service-role client.
-    file_options values must be strings (supabase-py quirk)."""
+    file_options values must be strings (supabase-py quirk).
+
+    DPDP: an image is stored only with a face-blur proof — the request's x-face-blur header, or
+    `face_blur=` (SafeOps Vision passes the evidence's blurModelVersion)."""
+    require_face_blur(storage_path, content_type, by=face_blur)
     client = _get_client()
     try:
         client.storage.from_(settings.supabase_incident_bucket).upload(

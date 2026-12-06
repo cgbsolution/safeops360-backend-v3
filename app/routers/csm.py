@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user
 from app.models.csm import CsmDocument, CsmPrequalification, CsmQuestionnaireTemplate, CsmWorkOrder, CsmEvaluation
@@ -1014,6 +1015,7 @@ async def document_upload_url(body: UploadUrlIn, user: User = Depends(get_curren
     if not st.is_storage_configured():
         raise HTTPException(503, "File storage is not configured")
     path = f"csm/{body.contractorCompanyId}/{secrets.token_hex(4)}-{safe_name(body.fileName)}"
+    require_face_blur(path, body.mimeType)  # DPDP: photos must be face-blurred on the device
     try:
         signed = st.create_signed_upload_url(path)
     except RuntimeError as e:

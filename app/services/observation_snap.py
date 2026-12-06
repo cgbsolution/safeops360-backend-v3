@@ -234,6 +234,9 @@ Rules:
 - Describe only what is visible: the equipment, the act or condition, people's PPE and position. Never guess \
 names, roles, the plant area, what happened before or after, causes or injuries. Mark anything you are unsure \
 of with "(to confirm)". Never take the location from the photo.
+- Faces are blurred on the reporter's phone before you see the photo (privacy law). A blurred patch over a face \
+is not a defect: never mention it, and never report missing eye or face protection you can't see behind it; \
+mark it "(to confirm)" instead.
 - The reporter's note (if any) is extra context from the person who was there: trust it over your reading of \
 the photo, and use their words for where it was.
 - observationType: UNSAFE_ACT (a person doing something unsafe), UNSAFE_CONDITION (an unsafe physical state), \

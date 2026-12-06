@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.permit import (
@@ -324,6 +324,9 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
     rebase_gas_dates(rec["gasLog"], vf)
     issues = jsl_cwp.check_record(rec, valid_from=vf, valid_to=vt, location=body.get("location"),
                                   work_description=body.get("workDescription"))
+    vi = jsl_cwp.validity_issue(vt, datetime.now(timezone.utc), stage="DIGITAL")
+    if vi:
+        issues.insert(0, vi)
     if not body.get("areaId"):
         issues.append(jsl_cwp.Issue("workDescription", "Pick the area of the plant the work is in."))
     issuer_id, aic_id = body.get("issuerId"), body.get("areaInchargeId")
@@ -382,6 +385,49 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
 
 
 # ── digitise a paper permit ────────────────────────────────────────────────
+DUPLICATE_WINDOW = timedelta(days=45)  # paper books restart their numbers; within this it is the same permit
+
+
+def _serial_key(serial: Any) -> str | None:
+    """'0458', '458', ' 0458 ' → '458'. None when blank."""
+    s = str(serial or "").strip().lower()
+    return (s.lstrip("0") or "0") if s else None
+
+
+async def paper_duplicate(db: AsyncSession, plant_id: str | None, serial: Any, unit: str | None,
+                          valid_from: datetime | None) -> Permit | None:
+    """A permit already digitised from the same paper: same plant, paper serial no.
+    (leading zeros ignored), unit and about the same dates. A cancelled or rejected
+    copy does not count, so a wrong digitisation can be withdrawn and done again."""
+    key = _serial_key(serial)
+    if not (plant_id and key):
+        return None
+    q = (select(Permit).join(PermitFormRecord, PermitFormRecord.permitId == Permit.id)
+         .where(Permit.plantId == plant_id, Permit.isDeleted.is_(False),
+                Permit.status.notin_((PermitStatus.CANCELLED, PermitStatus.REJECTED)),
+                PermitFormRecord.formatCode == jsl_cwp.FORMAT_CODE,
+                func.coalesce(func.nullif(func.ltrim(func.lower(func.trim(PermitFormRecord.paperSerialNo)), "0"), ""),
+                              "0") == key)
+         .order_by(Permit.createdAt.desc()).limit(5))
+    if unit:
+        q = q.where((PermitFormRecord.unit == unit) | PermitFormRecord.unit.is_(None))
+    try:
+        async with db.begin_nested():
+            rows = (await db.execute(q)).scalars().all()
+    except Exception as e:  # noqa: BLE001 — format table missing: nothing to compare with
+        log.warning("paper duplicate check skipped: %s", str(e)[:200])
+        return None
+    for p in rows:
+        if valid_from is None or p.validFrom is None or abs(_db(p.validFrom) - valid_from) <= DUPLICATE_WINDOW:
+            return p
+    return None
+
+
+def duplicate_message(serial: Any, dup: Permit) -> str:
+    return (f"Paper permit no. {str(serial).strip()} is already digitised as {dup.number}. "
+            "Open that permit instead; to digitise it again, cancel that one first.")
+
+
 async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> dict[str, Any]:
     from app.routers.ptw import CreateOptions, create_permit_record  # noqa: PLC0415
     from app.services import workflow_engine  # noqa: PLC0415
@@ -409,8 +455,17 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     stage, stage_notes = jsl_cwp.paper_stage(sigs_in)
     issues = jsl_cwp.check_record(rec, valid_from=vf, valid_to=vt, location=body.get("location"),
                                   work_description=body.get("workDescription"))
+    vi = jsl_cwp.validity_issue(vt, datetime.now(timezone.utc), stage=stage)
+    if vi and vi.severity == "error":
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            {"message": vi.message, "issues": [vi.as_dict(), *(i.as_dict() for i in issues)]})
+    if vi:
+        issues.insert(0, vi)
     if len((body.get("workDescription") or "").strip()) < 10:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The work description needs at least 10 characters.")
+    dup = await paper_duplicate(db, plant_id, body.get("paperSerialNo"), rec["unit"], vf)
+    if dup is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, duplicate_message(body.get("paperSerialNo"), dup))
     if stage == "ISSUER":
         # Nobody signed yet: the issuer approves in the tool and must see a complete form.
         errs = jsl_cwp.errors(issues)

@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user, require_permission_with_context
 from app.models.incident import (
@@ -1970,6 +1971,7 @@ async def upload_attachment(
         if init.mimeType not in ALLOWED_MIME:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"MIME type {init.mimeType} is not allowed.")
         storage_path = build_storage_path(incident_id=incident_id, category=init.category, file_name=init.fileName)
+        require_face_blur(storage_path, init.mimeType)  # DPDP: photos must be face-blurred on the device
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001

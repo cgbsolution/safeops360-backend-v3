@@ -23,6 +23,7 @@ Plants without a format keep the ordinary wizard: `for-plant` answers
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -100,6 +101,12 @@ class _CheckIn(BaseModel):
     validTo: str | None = Field(None, max_length=40)
     location: str | None = Field(None, max_length=400)
     workDescription: str | None = Field(None, max_length=4000)
+    # Where the permit will start: DIGITAL, or the paper stage the signatures
+    # give (ISSUER, AREA_INCHARGE, ACTIVE, ...). Absent = validity not judged.
+    stage: str | None = Field(None, max_length=20)
+    # Paper only: flags a paper permit that is already digitised.
+    plantId: str | None = Field(None, max_length=60)
+    paperSerialNo: str | None = Field(None, max_length=60)
 
 
 @router.post("/formats/jsl/check")
@@ -110,10 +117,19 @@ async def check_jsl_permit(
 ) -> dict[str, Any]:
     """The form's own rules on a draft, so the page lists exactly what the
     server will refuse. Pure: reads and writes nothing."""
-    await _require(db, user, CREATE)
+    await _require(db, user, CREATE, body.plantId)
     rec = jsl_cwp.clean_record(body.record)
-    issues = jsl_cwp.check_record(rec, valid_from=fmt.parse_dt(body.validFrom), valid_to=fmt.parse_dt(body.validTo),
+    valid_to = fmt.parse_dt(body.validTo)
+    issues = jsl_cwp.check_record(rec, valid_from=fmt.parse_dt(body.validFrom), valid_to=valid_to,
                                   location=body.location, work_description=body.workDescription)
+    if body.stage:
+        vi = jsl_cwp.validity_issue(valid_to, datetime.now(timezone.utc), stage=body.stage.upper())
+        if vi:
+            issues.insert(0, vi)
+    if body.paperSerialNo and body.plantId:
+        dup = await fmt.paper_duplicate(db, body.plantId, body.paperSerialNo, rec["unit"], fmt.parse_dt(body.validFrom))
+        if dup is not None:
+            issues.insert(0, jsl_cwp.Issue("workDescription", fmt.duplicate_message(body.paperSerialNo, dup), blocking=True))
     return {"issues": [i.as_dict() for i in issues], "applicableBlocks": jsl_cwp.applicable_blocks(rec["workTypes"]),
             "gasTestApplies": jsl_cwp.gas_test_applies(rec["workTypes"], rec["gasLog"]),
             "gasRows": [jsl_cwp.gas_row_verdict(g, hot_work="HOT_WORK" in rec["workTypes"]).__dict__ for g in rec["gasLog"]]}
@@ -174,7 +190,7 @@ async def scan_jsl_permit(
         return {"ok": False, "reason": "not_a_permit",
                 "message": "This does not look like the JSL Common Work Permit. Check the photo and try again."}
     back = jsl_scan.normalise_back(back_raw)
-    review = jsl_scan.build_review(front, back, masters)
+    review = jsl_scan.build_review(front, back, masters, today=today)
     return {
         "ok": True, **review,
         "source": {"kind": "pdf" if method != "vision" else "images", "files": len(files),

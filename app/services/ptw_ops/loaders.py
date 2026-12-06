@@ -61,7 +61,8 @@ async def schema(db: AsyncSession, *, fresh: bool = False) -> dict[str, bool]:
            WHERE table_schema = current_schema()
              AND (table_name = ANY(:tables)
                   OR (table_name = 'Area' AND column_name IN ('geometry','sortOrder'))
-                  OR (table_name = 'PermitCrewMember' AND column_name IN ('checkedInAt','checkedOutAt')))"""
+                  OR (table_name = 'PermitCrewMember' AND column_name IN ('checkedInAt','checkedOutAt'))
+                  OR (table_name = 'PermitFormRecord' AND column_name = 'data'))"""
     ), {"tables": list(NEW_TABLES)})).all()
     have_tables = {r[0] for r in rows}
     have_cols = {f"{r[0]}.{r[1]}" for r in rows}
@@ -69,6 +70,8 @@ async def schema(db: AsyncSession, *, fresh: bool = False) -> dict[str, bool]:
     out["Area.geometry"] = "Area.geometry" in have_cols
     out["Area.sortOrder"] = "Area.sortOrder" in have_cols
     out["PermitCrewMember.checkedInAt"] = "PermitCrewMember.checkedInAt" in have_cols
+    # Optional (JSL paper-format plants): not part of `ready`.
+    out["PermitFormRecord"] = "PermitFormRecord.data" in have_cols
     out["ready"] = all(out[t] for t in NEW_TABLES) and out["Area.geometry"]
     _schema_cache = (time.monotonic(), out)
     return out
@@ -96,6 +99,15 @@ def _permit_sql(s: dict[str, bool]) -> str:
         'WHERE pc."permitId" = p.id) ctl ON true'
         if s["PermitControl"] else "LEFT JOIN LATERAL (SELECT NULL::text[] AS controls) ctl ON true"
     )
+    # Workers named on a format permit (JSL "persons on the job") who have no user
+    # account are on the job too, but cannot be PermitCrewMember rows.
+    named_join = (
+        'LEFT JOIN LATERAL (SELECT count(*) AS named FROM "PermitFormRecord" f '
+        "CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(f.data->'persons') = 'array' "
+        "THEN f.data->'persons' ELSE '[]'::jsonb END) pe "
+        "WHERE f.\"permitId\" = p.id AND jsonb_typeof(pe) = 'object' AND COALESCE(pe->>'userId', '') = '') nm ON true"
+        if s.get("PermitFormRecord") else "LEFT JOIN LATERAL (SELECT 0 AS named) nm ON true"
+    )
     # Only schema flags are interpolated — never request input.
     return f"""
 SELECT p.id, p.number, p.type::text AS type, p.status::text AS status, p."plantId", p."areaId",
@@ -105,7 +117,7 @@ SELECT p.id, p.number, p.type::text AS type, p.status::text AS status, p."plantI
        p."gasTestRequired", p."flraRequired", p."currentActiveFlraId", p."fireWatchPersonId",
        wi."currentStepName" AS step_name, ws."slaHours" AS step_sla_h,
        tk."assignedToId" AS task_assignee, tk."assignedAt" AS task_assigned_at,
-       cr.crew, cr.checked_in,
+       cr.crew, cr.checked_in, nm.named,
        gr."recordedAt" AS gas_at, gr."refreshDueBy" AS gas_due, gr."isExceedance" AS gas_exc,
        EXISTS (SELECT 1 FROM "PermitGasTestPlan" g WHERE g."permitId" = p.id) AS has_gas_plan,
        iso.iso_total, iso.iso_unverified,
@@ -136,6 +148,7 @@ LEFT JOIN LATERAL (
     ORDER BY le."createdAt" DESC LIMIT 1) lo ON true
 {ev_join}
 {ctl_join}
+{named_join}
 LEFT JOIN LATERAL (
     SELECT min(x.vt) AS cert_min,
            count(*) FILTER (WHERE x.vt <= CAST(:now AS timestamptz) + interval '1 day') AS cert_exp,
@@ -202,7 +215,7 @@ async def load_permits(db: AsyncSession, s: dict[str, bool], plant_id: str, now:
             receiverId=r.receiverId, contractorCompanyId=r.contractorCompanyId, contractorName=r.contractorName,
             closureType=r.closureType, closedAt=_utc(r.closedAt), activatedAt=_utc(r.activatedAt),
             workCompletedAt=_utc(r.workCompletedAt), cancelledAt=_utc(r.cancelledAt),
-            suspendedReason=r.suspendedReason, crewCount=int(r.crew or 0), crewCheckedIn=int(r.checked_in or 0),
+            suspendedReason=r.suspendedReason, crewCount=int(r.crew or 0) + int(r.named or 0), crewCheckedIn=int(r.checked_in or 0),
             gasRequired=bool(r.gasTestRequired or r.has_gas_plan), lastGasAt=_utc(r.gas_at),
             gasRefreshDueBy=_utc(r.gas_due), lastGasExceedance=bool(r.gas_exc),
             isolationsTotal=int(r.iso_total or 0), isolationsUnverified=int(r.iso_unverified or 0),

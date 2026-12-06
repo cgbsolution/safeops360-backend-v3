@@ -50,11 +50,18 @@ async def search_users(
     roleFallback: bool = Query(default=False, description="If the role filter matches nobody, return all (otherwise-filtered) users instead of an empty list."),
     take: int = Query(default=20, le=100),
     skip: int = 0,
+    id: list[str] = Query(default_factory=list, description="Look these users up by id (comma-separated or repeated); the other filters are ignored."),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Search users with optional filters. Drives the UserPicker dropdown."""
     stmt = select(User).options(selectinload(User.plant))
+    ids = [p.strip() for entry in id for p in str(entry).split(",") if p.strip()][:100]
+    if ids:
+        # The picker resolving the label of a preset value: the person may be far
+        # past the first page of an alphabetical list, or outside its filters.
+        rows = (await db.execute(stmt.where(User.id.in_(ids)).order_by(User.name))).scalars().all()
+        return {"users": [_picker_user(u) for u in rows]}
     if plantId:
         stmt = stmt.where(User.plantId == plantId)
     dep_filter = departmentId or department
@@ -120,21 +127,16 @@ async def search_users(
     else:
         rows = (await db.execute(_ordered(stmt))).scalars().all()
 
+    return {"users": [_picker_user(u) for u in rows]}
+
+
+def _picker_user(u: User) -> dict[str, Any]:
     return {
-        "users": [
-            {
-                "id": u.id,
-                "name": u.name,
-                "email": u.email,
-                "role": u.role,
-                "designation": u.designation,
-                "department": u.department,
-                "plant": (
-                    {"id": u.plant.id, "name": u.plant.name, "code": u.plant.code}
-                    if u.plant
-                    else None
-                ),
-            }
-            for u in rows
-        ]
+        "id": u.id,
+        "name": u.name,
+        "email": u.email,
+        "role": u.role,
+        "designation": u.designation,
+        "department": u.department,
+        "plant": {"id": u.plant.id, "name": u.plant.name, "code": u.plant.code} if u.plant else None,
     }

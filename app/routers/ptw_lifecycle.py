@@ -29,6 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user
 from app.models.flra import FLRA, FLRAStatus
@@ -80,6 +81,7 @@ from app.services.storage import (
     build_permit_storage_path,
     create_signed_download_url,
     create_signed_upload_url,
+    storage_error_message,
     is_storage_configured,
 )
 from app.services.workflow_engine import (
@@ -933,13 +935,13 @@ async def upload_attachment(
         storage_path = build_permit_storage_path(
             permit_id=permit_id, category=init.category, file_name=init.fileName
         )
+        require_face_blur(storage_path, init.mimeType)  # DPDP: photos must be face-blurred on the device
         try:
             signed = create_signed_upload_url(storage_path)
+        except HTTPException:
+            raise  # a refusal with its own message (the face-blur backstop), not a storage outage
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"Storage upload init failed: {e}",
-            ) from e
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)) from e
         att = PermitAttachment(
             permitId=permit.id,
             category=init.category,

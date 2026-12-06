@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user
 from app.models.permit import Permit
@@ -498,6 +499,7 @@ async def upload_layout_image(plant: str | None = Query(None), file: UploadFile 
     await _require_tables(db, "PlantLayout")
     if (file.content_type or "") not in ("image/png", "image/jpeg", "image/webp", "image/svg+xml"):
         raise HTTPException(400, "Layout must be a PNG, JPEG, WebP or SVG image")
+    require_face_blur(file.filename, file.content_type)  # DPDP: a photo layout must be face-blurred on the device
     data = await file.read()
     if len(data) > 8 * 1024 * 1024:
         raise HTTPException(400, "Layout image is larger than 8 MB")

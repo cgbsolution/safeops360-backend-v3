@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
+from app.core.face_blur import require_face_blur
 from app.core.deps import get_current_user
 from app.models.plant import Area, Plant
 from app.models.user import User
@@ -165,6 +166,7 @@ async def _snap_result(
     nearest = await _nearest(db, body.plantId, body.lat, body.lng)
     if not ai_enabled():
         return {"ok": False, "reason": "ai_disabled", "nearest": nearest}
+    require_face_blur(mime="image/jpeg")  # DPDP: a photo reaches the AI only face-blurred
     image = _decode_image(body.imageB64)
     if image is None:
         return {"ok": False, "reason": "bad_image", "nearest": nearest}

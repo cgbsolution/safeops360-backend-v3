@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.services.numbering import next_number
 from app.core.deps import get_current_user
 from app.core.db import get_db
@@ -906,6 +907,7 @@ async def photo_upload_url(body: PhotoInitIn, user: User = Depends(get_current_u
     if not is_storage_configured():
         raise HTTPException(503, "File storage is not configured on this server")
     path = build_evidence_storage_path(entity_type=fi.PHOTO_ENTITY, entity_id=e.id, category="ITEM_PHOTO", file_name=body.fileName)
+    require_face_blur(path, body.contentType)  # DPDP: photos must be face-blurred on the device
     try:
         signed = create_signed_upload_url(path)
     except Exception as ex:  # noqa: BLE001

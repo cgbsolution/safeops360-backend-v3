@@ -42,7 +42,7 @@ def env(monkeypatch):
     async def for_plant(db, plant_id):
         return state["eff"]
 
-    def upload(path, data, mime):
+    def upload(path, data, mime, **kw):
         if state["fail_on"] is not None and len(state["uploads"]) == state["fail_on"]:
             raise RuntimeError("storage down")
         state["uploads"].append((path, data, mime))

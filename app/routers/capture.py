@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user, require_permission_with_context
 from app.models.capture import CaptureAttachment, CaptureSubmission, CaptureTaxonomy
@@ -200,6 +201,7 @@ async def vision_suggest(
 
     lang = str(payload.get("lang") or "hi")
     mime_type = str(payload.get("mimeType") or "image/jpeg")
+    require_face_blur(mime=mime_type)  # DPDP: a photo reaches the AI only face-blurred
     try:
         image = base64.b64decode(str(payload.get("imageB64") or ""), validate=True)
     except Exception:  # noqa: BLE001
@@ -1151,6 +1153,7 @@ async def upload_attachment(
                 )
             ).scalar_one_or_none()
             if dup is not None:
+                require_face_blur(dup.storagePath, mime_type)  # DPDP: photos must be face-blurred on the device
                 signed = create_signed_upload_url(dup.storagePath)
                 return {"phase": "init", "attachmentId": dup.id, "storagePath": dup.storagePath,
                         "uploadUrl": signed["uploadUrl"], "token": signed["token"], "replayed": True}
@@ -1159,6 +1162,7 @@ async def upload_attachment(
         storage_path = build_storage_path(incident_id=sub.id, category=kind, file_name=file_name)
         if storage_path.startswith("incidents/"):
             storage_path = "capture/" + storage_path[len("incidents/"):]
+        require_face_blur(storage_path, mime_type)  # DPDP: photos must be face-blurred on the device
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
@@ -1257,6 +1261,7 @@ async def chunked_upload_init(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid kind")
     if mime_type not in ALLOWED_CAPTURE_MIME:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"MIME type {mime_type} is not allowed.")
+    require_face_blur(file_name, mime_type)  # DPDP: photos must be face-blurred on the device
     if total_size <= 0 or total_size > MAX_CAPTURE_FILE_SIZE:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid total size")
     if chunk_size <= 0 or chunk_size > MAX_CHUNK_BYTES:
@@ -1407,6 +1412,7 @@ async def chunked_upload_complete(
         storage_path = build_storage_path(incident_id=sub.id, category=session.kind, file_name=session.fileName)
         if storage_path.startswith("incidents/"):
             storage_path = "capture/" + storage_path[len("incidents/"):]
+        require_face_blur(storage_path, session.mimeType)  # DPDP: photos must be face-blurred on the device
         try:
             upload_object(storage_path, data, session.mimeType)
         except Exception as e:  # noqa: BLE001

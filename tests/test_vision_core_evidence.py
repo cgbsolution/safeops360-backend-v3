@@ -50,7 +50,7 @@ def event(**kw):
 @pytest.fixture
 def spy(monkeypatch):
     calls = {"upload": [], "lookups": [], "delete": []}
-    monkeypatch.setattr(storage, "upload_object", lambda p, d, c: calls["upload"].append((p, len(d), c)))
+    monkeypatch.setattr(storage, "upload_object", lambda p, d, c, **kw: calls["upload"].append((p, len(d), c)))
     monkeypatch.setattr(storage, "delete_storage_object", lambda p: calls["delete"].append(p))
     monkeypatch.setattr(storage, "is_storage_configured", lambda: True)
     state = {"event": event(), "existing": None}

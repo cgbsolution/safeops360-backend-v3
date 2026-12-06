@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user
 from app.models.user import User
@@ -463,6 +464,7 @@ async def upload_url(
     if body.contentType and body.contentType not in _ALLOWED_PHOTO_MIME:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Unsupported file type: {body.contentType}")
     path = _audit_photo_path(body.auditId, body.checkpointCode, body.fileName)
+    require_face_blur(path, body.contentType)  # DPDP: photos must be face-blurred on the device
     try:
         signed = create_signed_upload_url(path)
     except Exception as e:  # noqa: BLE001

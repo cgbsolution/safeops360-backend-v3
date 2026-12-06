@@ -42,6 +42,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
+from app.core.face_blur import require_face_blur
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.deps import get_current_user
@@ -749,6 +750,7 @@ async def upload_url(doc_id: str, body: UploadInitIn, user: User = Depends(get_c
     mime = _validate_file(body.fileName, body.mimeType, body.sizeBytes)
     _storage_guard()
     path = svc.build_kb_storage_path(d.id, body.fileName)
+    require_face_blur(path, mime)  # DPDP: photos must be face-blurred on the device
     try:
         signed = await asyncio.to_thread(create_signed_upload_url, path)
     except Exception as e:  # noqa: BLE001

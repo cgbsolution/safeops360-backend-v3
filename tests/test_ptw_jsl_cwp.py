@@ -374,6 +374,199 @@ def test_build_review_without_back_side():
     assert r["record"]["backSide"] == {}
 
 
+def test_stray_check_detail_moves_to_its_line():
+    raw = _front_raw()
+    raw["checks"]["S6"] = {"a": "Y", "d": "harness, helmet, elec. gloves", "c": 0.9}  # written above line 7
+    raw["checks"]["S2"] = {"a": "Y", "d": "HRD/FIN/031", "c": 0.9}
+    raw["checks"]["S9"] = {"a": "Y", "d": "something else", "c": 0.9}
+    f = jsl_scan.normalise_front(raw)
+    sc = f["safetyChecks"]
+    assert sc["S7"]["detail"] == "harness, helmet, elec. gloves"
+    assert sc["S1"]["detail"] == "HRD/FIN/031"
+    # Nowhere to show it on lines without a write-in: never kept there (it would be saved unseen).
+    assert all(sc[c]["detail"] is None for c in sc if c not in ("S1", "S7", "S11"))
+    # A line that already has its own write-in keeps it.
+    raw["checks"]["S7"] = {"a": "Y", "d": "helmet", "c": 0.9}
+    assert jsl_scan.normalise_front(raw)["safetyChecks"]["S7"]["detail"] == "helmet"
+
+
+def test_rows_read_twice_in_overlapping_strips_are_kept_once():
+    raw = _front_raw(
+        persons=[{"name": "Ramesh Kumar", "htFit": True}, {"name": "Suresh"}, {"name": "ramesh  kumar", "htFit": True}],
+        gas=[{"time": "08:45", "o2": 20.9, "lel": 0}, {"time": "08:45", "o2": 20.9, "lel": 0, "toxicPpm": 0}],
+        loto={"rows": [{"control": "MCC feeder 7", "lockNo": "L-245"}, {"control": "MCC  feeder 7", "lockNo": "L-245"}]},
+    )
+    f = jsl_scan.normalise_front(raw)
+    assert [p["name"] for p in f["persons"]] == ["Ramesh Kumar", "Suresh"]
+    assert len(f["gas"]) == 1 and len(f["loto"]["rows"]) == 1
+
+
+def test_date_doubts():
+    f = jsl_scan.normalise_front(_front_raw())  # 03/12/2026, declaration signed 03/12/2026
+    assert jsl_scan.date_doubts(f, "2026-12-04") == ({}, [])
+    # 04 read as 24: the declaration says otherwise.
+    f = jsl_scan.normalise_front(_front_raw(dateFrom={"v": "23/12/2026", "c": 0.95}))
+    notes, _ = jsl_scan.date_doubts(f, "2026-12-04")
+    assert "signed on 03/12/2026" in notes["validFrom"] and notes["validTo"] == notes["validFrom"]
+    # Nothing signed with a date: today is the yardstick.
+    raw = _front_raw(dateFrom={"v": "24/12/2026", "c": 0.95})
+    raw["declaration"] = {}
+    notes, _ = jsl_scan.date_doubts(jsl_scan.normalise_front(raw), "2026-12-06")
+    assert "in the future" in notes["validFrom"]
+    raw["dateFrom"] = {"v": "04/12/2025", "c": 0.95}
+    notes, _ = jsl_scan.date_doubts(jsl_scan.normalise_front(raw), "2026-12-06")
+    assert "two months ago" in notes["validFrom"]
+    # A signature dated in the future is a warning.
+    raw = _front_raw()
+    raw["declaration"]["receiver"]["at"] = "28/12/2026 08:40"
+    _, warns = jsl_scan.date_doubts(jsl_scan.normalise_front(raw), "2026-12-04")
+    assert any("in the future (28/12/2026)" in w for w in warns)
+
+
+def test_build_review_flags_a_doubtful_date():
+    front = jsl_scan.normalise_front(_front_raw(dateFrom={"v": "23/12/2026", "c": 0.95}))
+    r = jsl_scan.build_review(front, jsl_scan.normalise_back({}), _masters(), today="2026-12-04")
+    assert r["fields"]["validFrom"]["status"] == "low" and "03/12/2026" in r["fields"]["validFrom"]["note"]
+    assert r["flagged"] >= 1
+
+
+def test_build_review_keeps_only_the_blocks_of_the_ticked_work():
+    front = jsl_scan.normalise_front(_front_raw(workTypes={"v": ["HOT_WORK"], "c": 0.9}))
+    back = jsl_scan.normalise_back({"isBackSide": True, "answers": {
+        "A1": "D", "B1": "D",                 # A always, B = hot work
+        "D1": "NA", "D2": "NA",               # all-NA block of work not ticked: reader noise, dropped quietly
+        "E1": "D"}})                          # Done ticks for work not ticked: dropped, with a warning
+    r = jsl_scan.build_review(front, back, _masters())
+    assert sorted(r["record"]["backSide"]) == ["A", "B"]
+    assert any(w.startswith("Block E") for w in r["warnings"])
+    assert not any(w.startswith("Block D") for w in r["warnings"])
+
+
+def _jpeg(w: int, h: int) -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), "white").save(buf, "JPEG")
+    return buf.getvalue()
+
+
+def test_tile_photos_sends_overlapping_strips_under_the_token_cap():
+    from PIL import Image
+    import io
+
+    page = base.ScanFile("front.jpg", "image/jpeg", _jpeg(1697, 2400))
+    wide = base.ScanFile("wide.jpg", "image/jpeg", _jpeg(2400, 1697))
+    files, labels = jsl_scan.tile_photos([page, wide])
+    assert labels == ["Photo 1 of 2, top third:", "Photo 1 of 2, middle third:", "Photo 1 of 2, bottom third:",
+                      "Photo 2 of 2:"]
+    assert files[-1] is wide
+    for f in files[:3]:
+        w, h = Image.open(io.BytesIO(f.data)).size
+        assert w * h <= jsl_scan.TILE_PIXELS * 1.01 and max(w, h) <= 1568
+        assert -(-w // 28) * -(-h // 28) <= 1568  # visual tokens: not shrunk again by the API
+    # Unreadable bytes go as they are.
+    junk = base.ScanFile("x.jpg", "image/jpeg", b"not an image")
+    assert jsl_scan.tile_photos([junk]) == ([junk], ["Photo 1 of 1:"])
+
+
+def test_pdf_pages_are_rendered_and_tiled():
+    pytest.importorskip("pypdfium2")
+    from fpdf import FPDF
+
+    pdf = FPDF()
+    for _ in range(2):
+        pdf.add_page()
+        pdf.set_font("helvetica", size=12)
+        pdf.cell(text="COMMON WORK PERMIT")
+    data = bytes(pdf.output())
+    files, labels, rendered = jsl_scan.prepare([base.ScanFile("p.pdf", "application/pdf", data)])
+    assert rendered and len(files) == 6 and labels[0] == "Page 1 of 2, top third:"
+    assert all(f.media_type == "image/jpeg" for f in files)
+    # Not a PDF it can open: the document path takes it, as before.
+    bad = base.ScanFile("bad.pdf", "application/pdf", b"%PDF-1.4 broken")
+    assert jsl_scan.prepare([bad]) == ([bad], [], False)
+
+
+def test_pdf_with_too_many_pages_is_refused_with_a_clear_message():
+    pytest.importorskip("pypdfium2")
+    from fpdf import FPDF
+
+    pdf = FPDF()
+    for _ in range(jsl_scan.PDF_MAX_PAGES + 1):
+        pdf.add_page()
+    with pytest.raises(base.ScanError, match="front and back"):
+        jsl_scan.render_pdf(base.ScanFile("p.pdf", "application/pdf", bytes(pdf.output())))
+
+
+class _FakeClient:
+    """Anthropic client stand-in: replies in order (an Exception is raised)."""
+
+    def __init__(self, replies):
+        self.replies, self.calls, self.options = list(replies), [], []
+        self.messages = self
+
+    def with_options(self, **kw):
+        self.options.append(kw)
+        return self
+
+    def create(self, **kw):
+        from types import SimpleNamespace
+
+        self.calls.append(kw)
+        r = self.replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return SimpleNamespace(content=[SimpleNamespace(text=r)], stop_reason="end_turn",
+                               usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+
+
+def _api_error(status: int):
+    import anthropic
+    import httpx
+
+    req = httpx.Request("POST", "https://api.example/v1/messages")
+    return anthropic.APIStatusError("busy", response=httpx.Response(status, request=req), body=None)
+
+
+def test_extract_retries_a_busy_ai_service_once_with_the_jsl_timeout(monkeypatch):
+    import asyncio
+
+    fake = _FakeClient([_api_error(529), '{"isPermit": true}'])
+    monkeypatch.setattr("app.services.ai.anthropic_client._get_client", lambda: fake)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda s: real_sleep(0))
+    f = base.ScanFile("a.jpg", "image/jpeg", _jpeg(300, 400))
+    data, method = asyncio.run(base.extract([f], today="2026-12-06", plant_name=None, labels=["Photo 1 of 1:"],
+                                            timeout_s=jsl_scan.CALL_TIMEOUT_S, attempts=2))
+    assert data == {"isPermit": True} and method == "vision" and len(fake.calls) == 2
+    assert fake.options[0]["timeout"] == jsl_scan.CALL_TIMEOUT_S
+    assert [b["type"] for b in fake.calls[0]["messages"][0]["content"]] == ["text", "image", "text"]
+
+
+def test_extract_does_not_retry_a_timeout(monkeypatch):
+    import asyncio
+
+    import anthropic
+    import httpx
+
+    fake = _FakeClient([anthropic.APITimeoutError(request=httpx.Request("POST", "https://api.example")), "{}"])
+    monkeypatch.setattr("app.services.ai.anthropic_client._get_client", lambda: fake)
+    f = base.ScanFile("a.jpg", "image/jpeg", _jpeg(300, 400))
+    with pytest.raises(base.ScanError, match="could not be read right now"):
+        asyncio.run(base.extract([f], today="2026-12-06", plant_name=None, attempts=2))
+    assert len(fake.calls) == 1
+    assert not base._retryable(_api_error(400)) and base._retryable(_api_error(429))
+
+
+def test_pdf_rendering_is_serialised():
+    """PDFium crashes the process when two threads render at once."""
+    import threading
+
+    assert isinstance(jsl_scan._PDFIUM_LOCK, type(threading.Lock()))
+
+
 # ── routing ────────────────────────────────────────────────────────────────
 def test_format_routes_mount_before_permit_detail():
     from app.main import app
@@ -451,3 +644,96 @@ def test_gas_readings_take_their_date_from_the_permit():
     assert [r["at"] for r in night] == ["2026-12-04T21:40", "2026-12-05T02:15"]
 
     fmt.rebase_gas_dates(rows, None)   # no From yet: left alone
+
+
+def test_suggest_area_from_the_written_location():
+    areas = [("1", "HRD - Reheating Furnace"), ("2", "HRD - Roughing Mill"), ("3", "HRD - Finishing Mill"),
+             ("4", "CRD - Annealing & Pickling Line"), ("5", "CRD - Cold Rolling Mill")]
+    assert jsl_scan.suggest_area("HRD Finishing Bay - EOT Crane No. 4 (30 T)", "HRD", areas)[0] == "3"
+    assert jsl_scan.suggest_area("CRD Pickling Line - Rinse Tank RT-3", "CRD", areas)[0] == "4"
+    assert jsl_scan.suggest_area("HRM Steckel Mill - roughing stand", "HRD", areas)[0] == "2"
+    # Only generic words in common, or nothing at all: no guess.
+    assert jsl_scan.suggest_area("Mill Stand 2", "HRD", areas) == (None, None, 0.0)
+    assert jsl_scan.suggest_area("Admin block", None, areas) == (None, None, 0.0)
+    # In the review: suggested, flagged for a check.
+    front = jsl_scan.normalise_front(_front_raw(location={"v": "HRD Finishing Bay, crane 4", "c": 0.9}))
+    m = base.Masters(plant_id="p", plant_name="x", areas=areas, departments=[], contractors=[], users=[],
+                     current_user_id="u")
+    r = jsl_scan.build_review(front, jsl_scan.normalise_back({}), m)
+    assert r["areaId"] == "3" and r["fields"]["area"]["status"] == "low"
+    assert "HRD - Finishing Mill" in r["fields"]["area"]["note"]
+
+
+def test_flagged_counts_only_blocks_on_the_form():
+    """Blank blocks of work not ticked come back with confidence 0: not 'items to check'."""
+    front = jsl_scan.normalise_front(_front_raw(workTypes={"v": ["HOT_WORK"], "c": 0.95}))
+    back = jsl_scan.normalise_back({"isBackSide": True, "answers": {"A1": "D", "B1": "D"},
+                                    "blockConfidence": {"A": 0.95, "B": 0.95, "C": 0, "D": 0, "E": 0}})
+    r = jsl_scan.build_review(front, back, _masters())
+    assert r["blockConfidence"] == {"A": 0.95, "B": 0.95}
+    assert r["flagged"] == sum(1 for f in r["fields"].values() if f["status"] in ("low", "unreadable", "unresolved"))
+
+
+# ── a permit that still needs activating cannot start with its validity over ──
+def test_validity_issue_digital_past_is_blocking_error():
+    now = T0 + timedelta(hours=10)
+    vi = jsl_cwp.validity_issue(T0 + timedelta(hours=8), now, stage="DIGITAL")
+    assert vi and vi.severity == "error" and vi.blocking
+    assert "03 Dec 2026 17:00" in vi.message          # IST, not UTC
+    assert vi.as_dict()["blocking"] is True
+
+
+@pytest.mark.parametrize("stage", ["ISSUER", "AREA_INCHARGE"])
+def test_validity_issue_paper_awaiting_approval(stage):
+    vi = jsl_cwp.validity_issue(T0 + timedelta(hours=8), T0 + timedelta(days=2), stage=stage)
+    assert vi and vi.severity == "error" and vi.blocking and "lapsed" in vi.message
+
+
+def test_validity_issue_short_window_warns():
+    vi = jsl_cwp.validity_issue(T0 + timedelta(minutes=30), T0, stage="ISSUER")
+    assert vi and vi.severity == "warning" and not vi.blocking
+    assert "blocking" not in vi.as_dict()
+
+
+def test_validity_issue_paper_finished_stages_are_fine():
+    later = T0 + timedelta(days=3)
+    for stage in ("WORK_COMPLETED", "HANDBACK", "CLOSED"):
+        assert jsl_cwp.validity_issue(T0 + timedelta(hours=8), later, stage=stage) is None
+    vi = jsl_cwp.validity_issue(T0 + timedelta(hours=8), later, stage="ACTIVE")
+    assert vi and vi.severity == "warning"
+    assert jsl_cwp.validity_issue(T0 + timedelta(hours=8), T0, stage="DIGITAL") is None
+    assert jsl_cwp.validity_issue(None, T0) is None
+    assert jsl_cwp.validity_issue(datetime(2026, 12, 3, 9, 0), T0 + timedelta(days=1)) is None  # naive: not judged
+
+
+def test_activation_gate_message_is_local_time():
+    from app.services import ptw_activation_gate as gate
+    assert gate._local_text(datetime(2026, 12, 4, 14, 30, tzinfo=timezone.utc)) == "04 Dec 2026 20:00 IST"
+
+
+def test_paper_serial_key_ignores_zeros_and_case():
+    from app.services.ptw_formats import service as svc
+    assert svc._serial_key("0458") == svc._serial_key("458") == svc._serial_key(" 458 ") == "458"
+    assert svc._serial_key("A-12") == "a-12"
+    assert svc._serial_key("000") == "0"
+    assert svc._serial_key("") is None and svc._serial_key(None) is None
+
+
+def test_scanned_text_uses_plain_hyphens():
+    assert jsl_scan._plain_dashes("CRD Pickling Line – Rinse Tank RT-3") == "CRD Pickling Line - Rinse Tank RT-3"
+    assert jsl_scan._plain_dashes(None) is None
+
+
+def test_extension_and_resume_treat_stored_times_as_utc():
+    """Stored times come back zone-less. Copied as is into a timezone-aware column (asyncpg reads a
+    naive value as the server's local time) or compared with .timestamp(), they shifted by the
+    server's offset: on an IST server an approved extension moved the permit's end 5.5 h EARLY."""
+    import inspect
+
+    from app.routers import ptw, ptw_active
+
+    decide = inspect.getsource(ptw_active.decide_extension)
+    assert "permit.validTo = ext.newValidTo" not in decide
+    assert "replace(tzinfo=timezone.utc)" in decide
+    resume = inspect.getsource(ptw.resume_permit)
+    assert "permit.validTo.timestamp()" not in resume

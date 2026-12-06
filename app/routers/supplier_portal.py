@@ -27,6 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.services import supplier_portal as portal
 from app.services import vendors as vendor_svc
@@ -139,6 +140,7 @@ async def upload_url(
 
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", body.fileName)[:80] or "evidence"
     path = f"supplier-portal/{row.id}/{secrets.token_hex(4)}-{safe}"
+    require_face_blur(path, body.mimeType)  # DPDP: photos must be face-blurred on the device
     try:
         signed = create_signed_upload_url(path)
     except RuntimeError as e:

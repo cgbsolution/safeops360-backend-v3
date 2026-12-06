@@ -4,7 +4,9 @@ Two model calls run in parallel on the same photos / PDF: one transcribes the
 FRONT (header, work types, description, 13 checks, LOTO, gas log, persons,
 declaration, closure, handover), the other the BACK (Done / NA ticks for
 blocks A–I, remarks, "checklist verified by"). Splitting keeps each answer
-short enough to come back inside the browser proxy's ~26 s window.
+short, so the whole read takes about as long as the front alone. Photos go as
+overlapping horizontal strips (tile_photos) so handwriting reaches the model
+at a readable size.
 
 The model only transcribes. Everything after that is deterministic and
 unit-tested (tests/test_ptw_jsl_cwp.py):
@@ -21,16 +23,24 @@ signed on site, and the digital permit is the record of that paper.
 from __future__ import annotations
 
 import asyncio
+import io
+import math
 import re
-from datetime import datetime
+import threading
+from datetime import date, datetime
 from typing import Any
 
 from app.services import ptw_scan as base
 from app.services.ptw_formats import jsl_cwp
 
 LOW = base.LOW_CONFIDENCE
-MAX_TOKENS_FRONT = 2600
-MAX_TOKENS_BACK = 1400
+MAX_TOKENS_FRONT = 3600
+MAX_TOKENS_BACK = 1600
+# A full front (7 persons, LOTO, gas, closure) is ~2,000 output tokens: 15-25 s. The scan has its
+# own proxy route with a 110 s budget (safeops_360 api/ptw/formats/jsl/scan), so each call may
+# take 45 s and a busy / dropped call is tried once more.
+CALL_TIMEOUT_S = 45.0
+CALL_ATTEMPTS = 2
 
 _WT = ", ".join(w["code"] for w in jsl_cwp.WORK_TYPES)
 _CHECKS = "\n".join(f"  {c['code']}: {c['text']}" for c in jsl_cwp.SAFETY_CHECKS)
@@ -74,11 +84,17 @@ Codes:
 - checks, in order:
 {_CHECKS}
   "a" is the ticked column (Yes = Y, No = N, NA = NA). "d" is the handwriting on the line (HIRA/JSA Doc. No. for S1,
-  the PPE list for S7, the specification for S11).
+  the PPE list for S7, the specification for S11). Handwriting written just above a printed line belongs to that line.
+- Copy reference numbers (HIRA/JSA Doc. No., lock numbers, serial no.) exactly, character by character: never add,
+  drop or change a character, and never turn a number into a year (e.g. "014" stays "014").
 - closure.items: the ticked boxes among {_CLOSURE}; ticked = true, blank = false.
 - signed: true only when a signature (handwritten mark) is in that person's Signature box. name = the name written.
 - persons htFit: the "Ht fit" box is ticked.
-- Dates on this form are day-first. Times as written, converted to 24 h.
+- Dates on this form are day-first. Times as written, converted to 24 h. Read every digit of a date on its own
+  (0 and 2, 1 and 7, 3 and 8 look alike in handwriting); the header, declaration and gas-log dates of one permit
+  are usually the same day.
+- A photo may come in horizontal strips (top / bottom half, or thirds) that overlap by a few lines. Read the strips
+  of one photo together as one page: a row that shows in two strips is ONE row, so list it once.
 
 Rules:
 - Transcribe only what is on the paper. Never invent, infer or complete a value. Blank = null (and not unreadable).
@@ -108,6 +124,10 @@ Respond with ONLY one JSON object:
 Rules:
 - "D" = the Done box is ticked; "NA" = the NA box is ticked; null = neither (blank). Include only lines that carry a tick.
 - Transcribe only; never infer. blockConfidence: how sure you are of the ticks in that block (0..1).
+- Most blocks are left completely blank on a permit (their type of work was not ticked): leave every line of such a
+  block out. "NA" only where the NA box itself carries a tick mark.
+- A photo may come in horizontal strips (top / bottom half, or thirds) that overlap by a few lines. Read the strips
+  of one photo together as one page: a line that shows in two strips is ONE line.
 - If the back side is not among the images, respond {{"isBackSide": false}}."""
 
 
@@ -175,6 +195,54 @@ def _person(d: Any) -> dict[str, Any]:
     return {"name": base._clean_str(d.get("name"), 120), "signed": bool(d.get("signed")), "at": _signed_dt(d.get("at"))}
 
 
+def _unique(rows: list[dict[str, Any]], key) -> list[dict[str, Any]]:
+    """Drop repeats (a row read twice where two photo halves overlap). Keeps the first."""
+    seen, out = set(), []
+    for r in rows:
+        k = key(r)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
+# Only lines 1, 7 and 11 have a write-in. The model sometimes puts that handwriting on the
+# neighbouring line (e.g. the PPE list on line 6); there the form has no field, so it would be
+# saved unseen. Move it to the line it belongs to when that one is empty, else drop it.
+_PPE_WORDS = re.compile(r"helmet|harness|glove|shoe|boot|goggle|glass|mask|respirator|apron|ear ?(plug|muff)|"
+                        r"face ?shield|visor|coverall|ppe|suit|jacket|belt|lanyard", re.I)
+_DOC_NO = re.compile(r"hira|jsa|\b[a-z]{2,6}\s*/\s*[a-z0-9]{2,6}\s*/\s*\d", re.I)
+
+
+def _rehome_details(checks: dict[str, dict[str, Any]]) -> None:
+    homes = [c["code"] for c in jsl_cwp.SAFETY_CHECKS if c.get("detail")]
+    nos = {c["code"]: c["no"] for c in jsl_cwp.SAFETY_CHECKS}
+    for c in jsl_cwp.SAFETY_CHECKS:
+        a = checks[c["code"]]
+        if c.get("detail") or not a.get("detail"):
+            continue
+        text = a["detail"]
+        a["detail"] = None
+        if _PPE_WORDS.search(text):
+            home = "S7"
+        elif _DOC_NO.search(text):
+            home = "S1"
+        else:
+            home = min(homes, key=lambda h: abs(nos[h] - c["no"]))
+        if home in checks and not checks[home].get("detail"):
+            checks[home]["detail"] = text
+
+
+_DASHES = str.maketrans({chr(0x2013): "-", chr(0x2014): "-", chr(0x2212): "-"})  # en dash, em dash, minus sign
+
+
+def _plain_dashes(v: str | None) -> str | None:
+    """Handwriting has one dash; the reader sometimes types an en/em dash for it.
+    A plain hyphen keeps locations searchable and the same as typed ones."""
+    return v.translate(_DASHES) if v else v
+
+
 def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("isPermit") is False:
         return {"isPermit": False}
@@ -203,8 +271,8 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     conf["validFrom"] = min(conf.get("dateFrom", 0), conf.get("timeFrom", 0))
     conf["validTo"] = min(conf.get("dateTo", 0) or conf.get("dateFrom", 0), conf.get("timeTo", 0))
     out["shift"] = take("shift", lambda v: (base._clean_str(v, 2) or "").upper() or None)
-    out["location"] = take("location", lambda v: base._clean_str(v, 300))
-    out["workDescription"] = take("workDescription", lambda v: base._clean_str(v, 2000))
+    out["location"] = take("location", lambda v: _plain_dashes(base._clean_str(v, 300)))
+    out["workDescription"] = take("workDescription", lambda v: _plain_dashes(base._clean_str(v, 2000)))
 
     checks, cconf = {}, {}
     raw_checks = data.get("checks") if isinstance(data.get("checks"), dict) else {}
@@ -214,6 +282,7 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
         ans = {"Y": "YES", "YES": "YES", "N": "NO", "NO": "NO", "NA": "NA", "N/A": "NA"}.get(a)
         checks[c["code"]] = {"answer": ans, "detail": base._clean_str(x.get("d"), 300)}
         cconf[c["code"]] = base._conf(x.get("c"), 0.5) if ans else 0.0
+    _rehome_details(checks)
     out["safetyChecks"], conf["checks"] = checks, cconf
 
     loto = data.get("loto") if isinstance(data.get("loto"), dict) else {}
@@ -225,7 +294,8 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
                          "lockNo": base._clean_str(r.get("lockNo"), 60), "tagged": base._clean_str(r.get("tagged"), 3),
                          "remarks": base._clean_str(r.get("remarks"), 300), "c": base._conf(r.get("c"), 0.5)})
     out["loto"] = {"sheetAttached": (base._clean_str(loto.get("sheetAttached"), 4) or "").upper() or None,
-                   "rows": [r for r in rows if r["control"] or r["lockNo"]]}
+                   "rows": _unique([r for r in rows if r["control"] or r["lockNo"]],
+                                   lambda r: (base.norm_name(r["control"] or ""), base.norm_name(r["lockNo"] or "")))}
     confirm = loto.get("confirm") if isinstance(loto.get("confirm"), dict) else {}
     out["lotoConfirm"] = {"signed": bool(confirm.get("signed")), "writtenName": base._clean_str(confirm.get("name"), 120),
                           "at": _signed_dt(confirm.get("at"))}
@@ -238,14 +308,15 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
         gas.append({"time": t, "o2": jsl_cwp._num(g.get("o2")), "lel": jsl_cwp._num(g.get("lel")),
                     "toxicGas": base._clean_str(g.get("toxicGas"), 24), "toxicPpm": jsl_cwp._num(g.get("toxicPpm")),
                     "testerName": base._clean_str(g.get("tester"), 120), "c": base._conf(g.get("c"), 0.5)})
-    out["gas"] = [g for g in gas if g["o2"] is not None or g["lel"] is not None or g["toxicPpm"] is not None]
+    out["gas"] = _unique([g for g in gas if g["o2"] is not None or g["lel"] is not None or g["toxicPpm"] is not None],
+                         lambda g: g["time"] or (g["o2"], g["lel"], g["toxicPpm"]))
 
     persons = []
     for p in (data.get("persons") or [])[: jsl_cwp.MAX_PERSONS]:
         if isinstance(p, dict) and base._clean_str(p.get("name"), 120):
             persons.append({"name": base._clean_str(p.get("name"), 120), "htFit": bool(p.get("htFit")),
                             "c": base._conf(p.get("c"), 0.5)})
-    out["persons"] = persons
+    out["persons"] = _unique(persons, lambda p: base.norm_name(p["name"]))
 
     decl = data.get("declaration") if isinstance(data.get("declaration"), dict) else {}
     out["declaration"] = {k: _person(decl.get(k)) for k in ("receiver", "issuer", "areaIncharge")}
@@ -259,7 +330,7 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
             hand.append({"date": base._clean_str(h.get("date"), 20), "timeFrom": _time(h.get("timeFrom")),
                          "timeTo": _time(h.get("timeTo")), "receiverName": base._clean_str(h.get("receiverName"), 120),
                          "issuerName": base._clean_str(h.get("issuerName"), 120)})
-    out["handover"] = hand
+    out["handover"] = _unique(hand, lambda h: (h["date"], h["timeFrom"], h["timeTo"]))
     out["unreadable"] = [str(k)[:40] for k in (data.get("unreadable") or []) if isinstance(k, str)][:40]
     return out
 
@@ -292,6 +363,41 @@ def normalise_back(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_GENERIC = {"mill", "line", "section", "area", "bay", "plant", "unit", "shop", "the", "of", "and", "no", "near",
+            "at", "side", "floor", "building", "dept", "department", "zone"}
+
+
+def _words(s: str) -> set[str]:
+    return {w for w in re.split(r"[^a-z0-9]+", (s or "").lower()) if w}
+
+
+def suggest_area(location: str, unit: str | None, areas: list[tuple[str, str]]) -> tuple[str | None, str | None, float]:
+    """The area whose name's words show up in the written location ("HRD Finishing Bay - EOT
+    Crane 4" → "HRD - Finishing Mill"). Needs one distinctive word in common (not the unit, not
+    "mill" / "line"...) and a clear lead over the next area; else (None, None, 0)."""
+    loc = _words(location)
+    unit_w = (unit or "").lower()
+    scored = []
+    for aid, name in areas:
+        words = _words(name)
+        if not words:
+            continue
+        special = words - _GENERIC - {"hrd", "crd", unit_w}
+        hit = special & loc
+        if not hit:
+            continue
+        score = (2 * len(hit) + len((words - special) & loc)) / (2 * len(special) + len(words - special))
+        if unit_w and unit_w in words:
+            score += 0.15  # same unit as ticked on the paper
+        elif unit_w and ({"hrd", "crd"} & words):
+            score -= 0.3   # the other unit
+        scored.append((score, aid, name))
+    scored.sort(key=lambda x: -x[0])
+    if not scored or scored[0][0] < 0.4 or (len(scored) > 1 and scored[1][0] > scored[0][0] - 0.1):
+        return None, None, 0.0
+    return scored[0][1], scored[0][2], min(scored[0][0], 0.69)
+
+
 def _status(conf: float, unreadable: bool, has_value: bool) -> str:
     if unreadable:
         return "unreadable"
@@ -300,8 +406,50 @@ def _status(conf: float, unreadable: bool, has_value: bool) -> str:
     return "low" if conf < LOW else "ok"
 
 
-def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters) -> dict[str, Any]:
-    """Front + back + masters → what the review screen edits and import_paper takes."""
+def _day(s: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(s)[:10]) if s else None
+    except ValueError:
+        return None
+
+
+def _dmy(d: date) -> str:
+    return d.strftime("%d/%m/%Y")
+
+
+def date_doubts(front: dict[str, Any], today: str | None) -> tuple[dict[str, str], list[str]]:
+    """Handwritten digits are the commonest misread (04 → 24, 12 → 17). The model reads
+    them confidently, so check the dates against each other and against today.
+    Returns ({field: note} for validFrom / validTo, [warnings])."""
+    notes: dict[str, str] = {}
+    warnings: list[str] = []
+    now = _day(today)
+    vf, vt = _day(front.get("validFrom")), _day(front.get("validTo"))
+    signed = [d for d in (_day((front["declaration"].get(k) or {}).get("at"))
+                          for k in ("receiver", "issuer", "areaIncharge")) if d]
+    if vf:
+        if signed:
+            usual = max(set(signed), key=signed.count)
+            if abs((vf - usual).days) > 1:
+                notes["validFrom"] = f"Check the date: the declaration is signed on {_dmy(usual)}."
+        if "validFrom" not in notes and now and (vf - now).days > 1:
+            notes["validFrom"] = f"Check the date: {_dmy(vf)} is in the future."
+        if "validFrom" not in notes and now and (now - vf).days > 60:
+            notes["validFrom"] = f"Check the date: {_dmy(vf)} is more than two months ago."
+    if vt and vf and (vt - vf).days > 1:
+        notes["validTo"] = f"Check the date: the permit would end {(vt - vf).days} days after it starts."
+    elif vt and "validFrom" in notes and vt == vf:
+        notes["validTo"] = notes["validFrom"]
+    future = sorted({d for d in signed if now and (d - now).days > 1})
+    if future:
+        warnings.append("A signature on the paper is dated in the future (" + ", ".join(_dmy(d) for d in future)
+                        + "). Check the dates against the paper.")
+    return notes, warnings
+
+
+def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, today: str | None = None) -> dict[str, Any]:
+    """Front + back + masters → what the review screen edits and import_paper takes.
+    `today` (plant-local YYYY-MM-DD) lets the dates be sanity-checked."""
     warnings: list[str] = list(front.get("warnings") or [])
     conf = front["conf"]
     unread = set(front.get("unreadable") or [])
@@ -315,16 +463,29 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters) -
     for k in ("serialNo", "unit", "shift", "location", "workDescription", "validFrom", "validTo", "otherWorkType"):
         fields[k] = field(k, front.get(k))
     fields["workTypes"] = field("workTypes", front.get("workTypes"))
+    doubts, date_warnings = date_doubts(front, today)
+    warnings += date_warnings
+    for k, note in doubts.items():
+        if fields[k]["status"] in ("ok", "low"):
+            fields[k] = {**fields[k], "status": "low", "note": note}
 
-    # Area: best match of the written location against the plant's areas.
+    # Area: the written location against the plant's areas. A near-exact name is a match; else the
+    # area whose distinctive words appear in the location is suggested (and flagged for a check).
     area_id = None
     if front.get("location"):
         mt = base.match_name(front["location"], m.areas, threshold=0.8)
-        area_id = mt.id
-        fields["area"] = {"value": mt.id, "text": front["location"], "confidence": round(mt.score, 2),
-                          "status": "ok" if mt.id else "unresolved",
-                          "note": f"Matched to {mt.name}" if mt.id else "Pick the area on the form.",
-                          "candidates": mt.candidates}
+        if mt.id:
+            area_id = mt.id
+            fields["area"] = {"value": mt.id, "text": front["location"], "confidence": round(mt.score, 2),
+                              "status": "ok", "note": f"Matched to {mt.name}", "candidates": mt.candidates}
+        else:
+            sid, sname, sscore = suggest_area(front["location"], front.get("unit"), m.areas)
+            area_id = sid
+            fields["area"] = {"value": sid, "text": front["location"], "confidence": round(sscore, 2),
+                              "status": "low" if sid else "unresolved",
+                              "note": (f"Suggested from the location: {sname}. Check it." if sid
+                                       else "Pick the area on the form."),
+                              "candidates": mt.candidates}
     else:
         fields["area"] = {"value": None, "text": None, "confidence": 0, "status": "blank", "note": None}
 
@@ -357,6 +518,19 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters) -
     for g in gas[1:]:
         g["phase"] = "EXTENSION" if front.get("handover") else "RETEST"
 
+    # Back side: only the blocks of the work types ticked on the front. The form shows no others,
+    # so anything kept there would be saved unseen. A block the reader marked all-NA is noise
+    # (blank on the paper); a block with Done ticks may mean a work type was missed: say so.
+    applicable = set(jsl_cwp.applicable_blocks(front.get("workTypes") or []))
+    back_side = {}
+    for bcode, items in (back.get("backSide") or {}).items():
+        if bcode in applicable:
+            back_side[bcode] = items
+        elif any(v.get("answer") == "DONE" for v in items.values()):
+            title = jsl_cwp.BLOCK_BY_CODE[bcode]["title"]
+            warnings.append(f"Block {bcode} ({title}) on the back side has ticks, but that type of work is not ticked on "
+                            "the front. If it was missed, tick the type of work and fill the block.")
+
     loto_rows = [{"controlType": r["controlType"], "control": r["control"], "lockNo": r["lockNo"],
                   "tagged": {"Y": "Y", "YES": "Y", "N": "N", "NO": "N"}.get((r["tagged"] or "").upper()),
                   "remarks": r["remarks"], "confidence": round(r["c"], 2)} for r in front["loto"]["rows"]]
@@ -371,7 +545,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters) -
                  "rows": loto_rows},
         "gasLog": gas,
         "persons": [{"name": p["name"], "userId": p["userId"], "htFit": p["htFit"]} for p in persons],
-        "backSide": back.get("backSide") or {},
+        "backSide": back_side,
         "otherPrecautions": back.get("otherPrecautions"),
     }
 
@@ -406,7 +580,8 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters) -
     closure_items = {k: ("DONE" if v else None) for k, v in front["closureItems"].items()}
     flagged = sum(1 for f in fields.values() if f["status"] in ("low", "unreadable", "unresolved"))
     flagged += sum(1 for c, v in front["conf"].get("checks", {}).items() if record["safetyChecks"][c]["answer"] and v < LOW)
-    flagged += sum(1 for v in (back.get("blockConf") or {}).values() if v < LOW)
+    block_conf = {k: v for k, v in (back.get("blockConf") or {}).items() if k in back_side}
+    flagged += sum(1 for v in block_conf.values() if v < LOW)
     return {
         "record": record,
         "validFrom": front.get("validFrom"), "validTo": front.get("validTo"),
@@ -414,7 +589,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters) -
         "areaId": area_id, "paperSerialNo": serial,
         "fields": fields,
         "checkConfidence": {k: round(v, 2) for k, v in front["conf"].get("checks", {}).items()},
-        "blockConfidence": {k: round(v, 2) for k, v in (back.get("blockConf") or {}).items()},
+        "blockConfidence": {k: round(v, 2) for k, v in block_conf.items()},
         "backUnreadable": back.get("unreadable") or [],
         "people": people,
         "persons": persons,
@@ -430,15 +605,137 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters) -
     }
 
 
+# ── photo tiling ───────────────────────────────────────────────────────────
+# The model sees at most ~1568 visual tokens per image (28 px patches), so a whole A4 photo
+# reaches it at about 920 x 1300 px: too small for handwritten digits (04 read as 24, L-118
+# as L-318). Each portrait page goes as TILE_ROWS overlapping horizontal strips instead, each
+# just under the token cap, so the handwriting reaches the model 1.3-1.6x larger.
+TILE_IMAGES = True
+TILE_ROWS = 3
+TILE_PIXELS = 1_140_000   # ≈1450 visual tokens
+TILE_OVERLAP = 0.05       # of the page height, added above and below every cut
+_PARTS = {2: ("top half", "bottom half"), 3: ("top third", "middle third", "bottom third")}
+
+
+def _strips(f: base.ScanFile, rows: int) -> list[tuple[str, base.ScanFile]] | None:
+    try:
+        from PIL import Image, ImageOps  # noqa: PLC0415
+
+        im = Image.open(io.BytesIO(f.data))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+    except Exception:  # noqa: BLE001  (unreadable here: the model gets the photo as it is)
+        return None
+    w, h = im.size
+    if h < 1.2 * w or h < 900:  # landscape or small: one page at full detail anyway
+        return None
+    ov = int(h * TILE_OVERLAP)
+    out = []
+    for i, part in enumerate(_PARTS[rows]):
+        box = (0, max(0, h * i // rows - ov), w, min(h, h * (i + 1) // rows + ov))
+        t = im.crop(box)
+        sc = min(1.0, math.sqrt(TILE_PIXELS / (t.width * t.height)), 1568 / max(t.size))
+        if sc < 1.0:
+            t = t.resize((max(1, round(t.width * sc)), max(1, round(t.height * sc))), Image.LANCZOS)
+        buf = io.BytesIO()
+        t.save(buf, "JPEG", quality=88)
+        out.append((part, base.ScanFile(f"{f.name} ({part})", "image/jpeg", buf.getvalue())))
+    return out
+
+
+def tile_photos(files: list[base.ScanFile], noun: str = "Photo") -> tuple[list[base.ScanFile], list[str]]:
+    """Photos → (images to send, a label for each). A PDF goes as it is."""
+    if not TILE_IMAGES or not files or files[0].media_type == "application/pdf":
+        return files, []
+    out, labels = [], []
+    n = len(files)
+    for i, f in enumerate(files, 1):
+        strips = _strips(f, TILE_ROWS)
+        if not strips:
+            out.append(f)
+            labels.append(f"{noun} {i} of {n}:")
+            continue
+        for part, tf in strips:
+            out.append(tf)
+            labels.append(f"{noun} {i} of {n}, {part}:")
+    return out, labels
+
+
+# ── PDF → page images ──────────────────────────────────────────────────────
+# Sent as a document, a PDF page reaches the model as one small image (and a typed
+# text layer, if any, that carries no ticks): S12 "NA" came back "NO", signatories
+# landed among the persons. Rendered and tiled, a PDF reads like photographed pages.
+PDF_RENDER_EDGE = 2400
+PDF_MAX_PAGES = base.MAX_IMAGES
+# PDFium is not thread-safe: two scans rendering at once in to_thread workers crash the
+# process. One render at a time per process (a page takes ~0.2 s).
+_PDFIUM_LOCK = threading.Lock()
+
+
+def render_pdf(f: base.ScanFile) -> list[base.ScanFile] | None:
+    """PDF pages → JPEG page images. None when the renderer is missing or cannot open the
+    file: the PDF then goes to the model as a document, as before."""
+    try:
+        import pypdfium2 as pdfium  # noqa: PLC0415
+    except ImportError:
+        return None
+    with _PDFIUM_LOCK:
+        return _render(pdfium, f)
+
+
+def _render(pdfium, f: base.ScanFile) -> list[base.ScanFile] | None:  # noqa: ANN001
+    try:
+        pdf = pdfium.PdfDocument(f.data)
+    except Exception:  # noqa: BLE001  (encrypted / damaged: let the document path report it)
+        return None
+    try:
+        n = len(pdf)
+        if n > PDF_MAX_PAGES:
+            raise base.ScanError(f"This PDF has {n} pages. Send only the permit's front and back "
+                                 f"(at most {PDF_MAX_PAGES} pages), or photograph them.")
+        out = []
+        for i in range(n):
+            page = pdf[i]
+            try:
+                w, h = page.get_size()
+                im = page.render(scale=PDF_RENDER_EDGE / max(w, h, 1)).to_pil().convert("RGB")
+            finally:
+                page.close()
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=85)
+            out.append(base.ScanFile(f"{f.name} page {i + 1}", "image/jpeg", buf.getvalue()))
+        return out or None
+    except base.ScanError:
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        pdf.close()
+
+
+def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool]:
+    """→ (images or the PDF to send, labels, rendered-from-PDF)."""
+    if files and files[0].media_type == "application/pdf" and TILE_IMAGES:
+        pages = render_pdf(files[0])
+        if pages:
+            out, labels = tile_photos(pages, noun="Page")
+            return out, labels, True
+        return files, [], False
+    out, labels = tile_photos(files)
+    return out, labels, False
+
+
 async def read_permit(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, dict, str]:
     """Both calls in parallel. The front is required; a failed back read
     degrades to 'back side not read' rather than failing the scan."""
+    files, labels, rendered = await asyncio.to_thread(prepare, files)
     front_task = base.extract(files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
-                              max_tokens=MAX_TOKENS_FRONT, label="jsl scan front")
+                              max_tokens=MAX_TOKENS_FRONT, label="jsl scan front", labels=labels,
+                              timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
     back_task = base.extract(files, today=today, plant_name=plant_name, system=BACK_SYSTEM,
-                             max_tokens=MAX_TOKENS_BACK, label="jsl scan back")
+                             max_tokens=MAX_TOKENS_BACK, label="jsl scan back", labels=labels,
+                             timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
     front_res, back_res = await asyncio.gather(front_task, back_task, return_exceptions=True)
     if isinstance(front_res, BaseException):
         raise front_res
     back_raw = back_res[0] if not isinstance(back_res, BaseException) else {}
-    return front_res[0], back_raw, front_res[1]
+    return front_res[0], back_raw, ("pdf_pages" if rendered else front_res[1])

@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.deps import get_current_user
@@ -496,6 +497,7 @@ async def upload_file(did: str, payload: dict[str, Any], user: User = Depends(ge
         if mime not in ALLOWED_MIME:
             raise HTTPException(400, f"MIME type {mime} is not allowed.")
         path = storage.build_evidence_storage_path(entity_type="psi_document", entity_id=d.id, category=d.docType, file_name=file_name)
+        require_face_blur(path, mime)  # DPDP: photos must be face-blurred on the device
         try:
             signed = storage.create_signed_upload_url(path)
         except Exception as e:  # noqa: BLE001

@@ -244,7 +244,7 @@ async def accept_upload(db: AsyncSession, gateway: VisionGateway, raw_meta: str 
     eid = gen_id()
     captured = meta.capturedAt if meta.capturedAt.tzinfo else meta.capturedAt.replace(tzinfo=timezone.utc)
     path = storage_path(plant_id, camera_id, eid, meta.kind, EXT[mime], captured)
-    await asyncio.to_thread(storage.upload_object, path, data, mime)
+    await asyncio.to_thread(storage.upload_object, path, data, mime, face_blur=meta.blurModelVersion)
     row = VisionEvidence(
         id=eid, tenantId=TENANT_DEFAULT, plantId=plant_id, cameraId=camera_id,
         eventId=event.id if event else None, candidateId=event.candidateId if event else None,

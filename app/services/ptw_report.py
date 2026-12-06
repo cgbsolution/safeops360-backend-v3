@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import base64
 import io
-from datetime import datetime
+import re
+from datetime import datetime, timezone
 from typing import Any
 
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
+
+# The plant's clock (IST unless the deployment sets REPORT_TIMEZONE), as every other report.
+from app.services.report_pdf import REPORT_TZ, REPORT_TZ_LABEL
 
 _REPL = {"—": "-", "–": "-", "‘": "'", "’": "'", "“": '"', "”": '"',
          "•": "*", "₹": "Rs ", "→": "->", "≥": ">=", "≤": "<=", " ": " "}
@@ -71,10 +75,34 @@ _UNEXECUTED_REASON_LABELS = {
 }
 
 
-def _fmt_dt(dt: datetime | None) -> str:
-    if dt is None:
+def _fmt_dt(dt: datetime | str | None) -> str:
+    """A stored time on the plant's clock. Naive values are UTC (how the database keeps them):
+    a permit written 09:00-17:00 on paper must not print as 03:30-11:30."""
+    if dt is None or dt == "":
         return "—"
-    return dt.strftime("%d %b %Y %H:%M UTC")
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except ValueError:
+            return dt
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(REPORT_TZ).strftime(f"%d %b %Y %H:%M {REPORT_TZ_LABEL}")
+
+
+_KEEP_UPPER = {"LOTO", "PPE", "FLRA", "HIRA", "JSA", "LEL", "O2", "CO", "H2S", "EOT", "HRD", "CRD", "SMS", "ID"}
+
+
+def _label(code: Any) -> str:
+    """HOT_WORK -> Hot work, LOTO_REMOVED -> LOTO removed. Text that is not a code is left alone."""
+    t = str(code or "").strip()
+    if not t or not re.fullmatch(r"[A-Z0-9_]+", t):
+        return t or "—"
+    words = t.split("_")
+    out = [w if w in _KEEP_UPPER else w.lower() for w in words]
+    if out[0] not in _KEEP_UPPER:
+        out[0] = out[0].capitalize()
+    return " ".join(out)
 
 
 def _fmt_gps(lat: float | None, lng: float | None, acc: float | None) -> str:
@@ -91,6 +119,7 @@ class _PtwReport(FPDF):
         super().__init__(orientation="P", unit="mm", format="A4")
         self.permit_number = permit_number
         self.provisional = provisional
+        self._section_no = 0
         self.set_auto_page_break(auto=True, margin=22)
         self.set_title(_s(f"Permit Close-out Report {permit_number}"))
 
@@ -152,6 +181,11 @@ class _PtwReport(FPDF):
 
     # ── layout helpers ──
     def section(self, title: str):
+        # Numbered in the order printed: sections with nothing to show are left out,
+        # and fixed numbers then jumped (6 -> 9).
+        self._section_no += 1
+        bare = re.sub(r"^[0-9]+[.]\s*", "", title)
+        title = f"{self._section_no}. {bare}"
         if self.get_y() > 255:
             self.add_page()
         self.ln(3)
@@ -179,12 +213,22 @@ class _PtwReport(FPDF):
         self.set_text_color(0, 0, 0)
 
     def table_row(self, cells: list[tuple[str, float]], h: float = 5.5):
+        """One row; long text wraps inside its column (it used to run over the next one)."""
         self.set_font("Helvetica", "", 8)
-        if self.get_y() > 265:
+        line_h = 4.0
+        texts = [(_s(str(t)[:400] if t not in (None, "") else "—"), w) for t, w in cells]
+        lines = [len(self.multi_cell(w, line_h, t, align="L", dry_run=True, output="LINES", new_x=XPos.RIGHT, new_y=YPos.TOP))
+                 for t, w in texts]
+        row_h = max(h, max(lines, default=1) * line_h + 1.5)
+        if self.get_y() + row_h > self.h - 24:
             self.add_page()
-        for text, w in cells:
-            self.cell(w, h, (text or "—")[:60], border=1)
-        self.ln(h)
+        x, y = self.l_margin, self.get_y()
+        for t, w in texts:
+            self.rect(x, y, w, row_h)
+            self.set_xy(x, y + 0.75)
+            self.multi_cell(w, line_h, t, align="L", new_x=XPos.RIGHT, new_y=YPos.TOP)
+            x += w
+        self.set_xy(self.l_margin, y + row_h)
 
 
 def render_ptw_closeout_pdf(data: dict[str, Any]) -> bytes:
@@ -212,7 +256,7 @@ def render_ptw_closeout_pdf(data: dict[str, Any]) -> bytes:
 
     pdf.section("1. Permit Certificate")
     pdf.kv("Permit No.", p["number"])
-    pdf.kv("Type", p["type"])
+    pdf.kv("Type", _label(p["type"]))
     pdf.kv("Plant / Location", f"{p['plantName']} — {p['location']}" + (f" ({p['specificLocation']})" if p.get("specificLocation") else ""))
     pdf.kv("Scope of Work", p["scopeOfWork"])
     pdf.kv("Validity", f"{_fmt_dt(p['validFrom'])}  ->  {_fmt_dt(p['validTo'])}")
@@ -312,17 +356,17 @@ def render_ptw_closeout_pdf(data: dict[str, Any]) -> bytes:
     # ── Approvals register ─────────────────────────────────────────────
     if data["approvals"]:
         pdf.section("4. Approvals Register")
-        pdf.table_header([("Step", 45), ("Approver", 55), ("Decision", 25), ("When", 40), ("Comments", 25)])
+        pdf.table_header([("Step", 38), ("Approver", 36), ("Decision", 22), ("When", 34), ("Comments", 60)])
         for a in data["approvals"]:
             pdf.table_row([
-                (a["step"], 45), (a["approverName"], 55), (a["decision"], 25),
-                (_fmt_dt(a["decidedAt"]), 40), ((a["comments"] or "—")[:24], 25),
+                (_label(a["step"]), 38), (a["approverName"], 36), (_label(a["decision"]), 22),
+                (_fmt_dt(a["decidedAt"]), 34), (a["comments"] or "—", 60),
             ])
 
     # ── Gas tests ──────────────────────────────────────────────────────
     if data["gasReadings"]:
         pdf.section("5. Gas Test Log")
-        pdf.table_header([("When", 38), ("By", 42), ("Readings", 70), ("Exceedance", 22), ("Pre-entry", 18)])
+        pdf.table_header([("When", 38), ("Recorded by", 42), ("Readings", 70), ("Exceedance", 22), ("Pre-entry", 18)])
         for g in data["gasReadings"]:
             readings = ", ".join(
                 f"{r.get('parameter')}={r.get('value')}" for r in (g["readings"] or [])
@@ -338,7 +382,7 @@ def render_ptw_closeout_pdf(data: dict[str, Any]) -> bytes:
         pdf.table_header([("Point / Tag", 45), ("Type", 30), ("Verified", 45), ("Restored", 45), ("LOTO", 25)])
         for i in data["isolations"]:
             pdf.table_row([
-                (i["tag"], 45), (i["type"], 30),
+                (i["tag"], 45), (_label(i["type"]), 30),
                 (f"{_fmt_dt(i['verifiedAt'])} {i['verifiedByName'] or ''}".strip(), 45),
                 (f"{_fmt_dt(i['restoredAt'])} {i['restoredByName'] or ''}".strip(), 45),
                 (i["lotoTag"] or "—", 25),
@@ -350,7 +394,7 @@ def render_ptw_closeout_pdf(data: dict[str, Any]) -> bytes:
         pdf.table_header([("Suspended", 40), ("Reason", 55), ("Resumed", 40), ("Re-FLRA", 20), ("By", 35)])
         for s in data["suspensions"]:
             pdf.table_row([
-                (_fmt_dt(s["suspendedAt"]), 40), ((s["reasonDetail"] or s["reason"])[:52], 55),
+                (_fmt_dt(s["suspendedAt"]), 40), (s["reasonDetail"] or _label(s["reason"]), 55),
                 (_fmt_dt(s["resumedAt"]), 40), ("yes" if s["reFlraRequired"] else "no", 20),
                 (s["byName"], 35),
             ])
@@ -360,7 +404,7 @@ def render_ptw_closeout_pdf(data: dict[str, Any]) -> bytes:
         for e in data["extensions"]:
             pdf.table_row([
                 (_fmt_dt(e["requestedAt"]), 40), (_fmt_dt(e["newValidTo"]), 40),
-                (e["status"], 25), (e["approverName"] or "—", 45), ((e["reason"] or "")[:38], 40),
+                (_label(e["status"]), 25), (e["approverName"] or "—", 45), (e["reason"] or "—", 40),
             ])
 
     # ── Work Completed + Handback + Closure ────────────────────────────
@@ -401,7 +445,7 @@ def render_ptw_closeout_pdf(data: dict[str, Any]) -> bytes:
         pdf.kv("Inspected at", _fmt_dt(p["siteVerifiedAt"]))
         pdf.kv("Inspected by", p["siteVerifiedByName"])
         for item, ok in (p.get("siteVerificationChecklist") or {}).items():
-            pdf.kv(f"  - {item}", "PASS" if ok else "FAIL")
+            pdf.kv(f"  - {_label(item)}", "PASS" if ok else "FAIL")
 
     pdf.section("11. Closure")
     pdf.kv("Closed at", _fmt_dt(p["closedAt"]))
@@ -444,6 +488,8 @@ def build_register_xlsx(rows: list[dict[str, Any]]) -> bytes:
         "Work Completed At", "Handback At", "Closed At", "Closing Remark",
         "Suspensions", "Extensions", "Gas Exceedances", "Archived",
     ]
+    # Say which clock the times are on.
+    headers = [f"{h} ({REPORT_TZ_LABEL})" if h.endswith(" At") or h in ("Valid From", "Valid To") else h for h in headers]
     header_fill = PatternFill("solid", fgColor="1E295A")
     for col, h in enumerate(headers, start=1):
         c = ws.cell(row=1, column=col, value=h)
@@ -451,7 +497,12 @@ def build_register_xlsx(rows: list[dict[str, Any]]) -> bytes:
         c.fill = header_fill
 
     def _d(v):
-        return v.strftime("%Y-%m-%d %H:%M") if isinstance(v, datetime) else (v or "")
+        # Plant clock, like the close-out report (stored values are UTC).
+        if not isinstance(v, datetime):
+            return v or ""
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=timezone.utc)
+        return v.astimezone(REPORT_TZ).strftime("%Y-%m-%d %H:%M")
 
     for r_i, r in enumerate(rows, start=2):
         values = [

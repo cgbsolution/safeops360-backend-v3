@@ -494,6 +494,11 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    # DPDP: carries the browser's "faces in this photo were blurred" header (x-face-blur) to the
+    # storage helpers and AI endpoints, which refuse an image without it (app/core/face_blur.py).
+    from app.core.face_blur import FaceBlurMiddleware
+    app.add_middleware(FaceBlurMiddleware)
+
     # Never leak a raw Python traceback to an API client (even in dev/debug).
     # Unhandled errors are logged server-side and returned as a clean JSON 500.
     # HTTPException keeps its own handler, so 4xx business errors are unaffected.

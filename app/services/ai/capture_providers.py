@@ -81,7 +81,9 @@ Respond ONLY with a JSON object:
  "description": <ONE short sentence describing the hazard in LANG>,
  "descriptionEn": <the same sentence in English>,
  "confidence": <0..1 — how sure you are about l1Code>}
-If the photo shows no recognisable workplace hazard, use nulls and confidence 0."""
+If the photo shows no recognisable workplace hazard, use nulls and confidence 0.
+Faces in the photo are blurred on the worker's phone for privacy: a blurred patch over a face is not a hazard,
+and missing eye or face protection you can't see behind it is not a finding."""
 
 _VISION_MEDIA_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 # The API caps a base64 image at 5 MB; base64 inflates by 4/3, so anything

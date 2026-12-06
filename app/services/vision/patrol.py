@@ -244,7 +244,7 @@ async def video_frames(db: Any, camera: VisionCamera, *, user_id: str, frames: l
             captured = base + timedelta(seconds=at)
             eid = gen_id()
             path = storage_path(camera.plantId, camera.id, eid, "KEYFRAME", "jpg", captured)
-            await asyncio.to_thread(storage.upload_object, path, data, "image/jpeg")
+            await asyncio.to_thread(storage.upload_object, path, data, "image/jpeg", face_blur=version)
             paths.append(path)
             run = VisionPatrolRun(
                 id=gen_id(), tenantId=TENANT_DEFAULT, plantId=camera.plantId, scheduleId=None, cameraId=camera.id,

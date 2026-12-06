@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 FORMAT_CODE = "JSL_CWP"
@@ -510,9 +510,15 @@ class Issue:
     section: str
     message: str
     severity: str = "error"   # error = blocks a digital submit; warning = shown to the issuer
+    # A paper permit signed past the issuer gets the form's errors as warnings; a
+    # blocking issue stays an error at every stage.
+    blocking: bool = False
 
-    def as_dict(self) -> dict[str, str]:
-        return {"section": self.section, "message": self.message, "severity": self.severity}
+    def as_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"section": self.section, "message": self.message, "severity": self.severity}
+        if self.blocking:
+            d["blocking"] = True
+        return d
 
 
 def _parse_local(s: Any) -> datetime | None:
@@ -634,6 +640,47 @@ def check_record(rec: dict[str, Any], *, valid_from: Any = None, valid_to: Any =
     if (checks.get("S13") or {}).get("answer") == "YES" and any(i.section == "backSide" and i.severity == "error" for i in out):
         out.append(Issue("safetyChecks", "Safety check 13 says the back side is complete, but it is not."))
     return out
+
+
+LOCAL_TZ = timezone(timedelta(minutes=330))  # the plant's clock (India)
+# Stages that still need approving and accepting in the tool: the permit must
+# still be valid then, or it can be approved but never activated.
+STAGES_ACTIVATED_IN_TOOL = ("DIGITAL", "ISSUER", "AREA_INCHARGE")
+SHORT_VALIDITY_MIN = 60
+
+
+def local_text(dt: datetime) -> str:
+    return dt.astimezone(LOCAL_TZ).strftime("%d %b %Y %H:%M")
+
+
+def validity_issue(valid_to: datetime | None, now: datetime, *, stage: str = "DIGITAL") -> Issue | None:
+    """Has the validity already run out for where the permit starts?
+
+    `stage` is DIGITAL (made in the tool) or a paper_stage() code. Needs an
+    aware `valid_to`; a naive one (no zone known) is not judged."""
+    if valid_to is None or valid_to.tzinfo is None:
+        return None
+    when = local_text(valid_to)
+    left_min = (valid_to - now).total_seconds() / 60
+    if stage in STAGES_ACTIVATED_IN_TOOL:
+        if left_min <= 0:
+            if stage == "DIGITAL":
+                return Issue("workDescription", f"The permit's 'To' time ({when}) has already passed. "
+                                                "Set the From and To for when the work will be done.", blocking=True)
+            return Issue("workDescription",
+                         f"This permit's validity ended on {when}. It still has to be approved in the tool, and a "
+                         "permit whose validity has ended can never be accepted. If the dates were read wrong, "
+                         "correct them. If they are right, the paper permit has lapsed: raise a fresh permit.",
+                         blocking=True)
+        if left_min < SHORT_VALIDITY_MIN:
+            return Issue("workDescription", f"The permit ends at {when}, less than an hour from now. The approvals "
+                                            "may not finish before it runs out.", "warning")
+        return None
+    if stage == "ACTIVE" and left_min <= 0:
+        return Issue("workDescription", f"This permit's validity ended on {when}. It will be recorded as issued and "
+                                        "then marked expired. If the work is finished, digitise it with the closure "
+                                        "signatures instead.", "warning")
+    return None
 
 
 def errors(issues: list[Issue]) -> list[Issue]:

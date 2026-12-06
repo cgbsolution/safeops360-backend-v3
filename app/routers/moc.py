@@ -32,6 +32,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user, require_permission_with_context
 from app.models.equipment import Equipment
@@ -1304,6 +1305,7 @@ async def upload_moc_attachment(
         storage_path = build_moc_storage_path(
             moc_id=cr_id, category=init.category, file_name=init.fileName
         )
+        require_face_blur(storage_path, init.mimeType)  # DPDP: photos must be face-blurred on the device
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001

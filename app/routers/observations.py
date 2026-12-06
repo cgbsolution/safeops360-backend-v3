@@ -21,6 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user, require_permission_with_context
 from app.models.observation import (
@@ -748,6 +749,7 @@ async def upload_attachment(
         # namespace per module. Done via simple replace.
         if storage_path.startswith("incidents/"):
             storage_path = "observations/" + storage_path[len("incidents/"):]
+        require_face_blur(storage_path, mime_type)  # DPDP: photos must be face-blurred on the device
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001

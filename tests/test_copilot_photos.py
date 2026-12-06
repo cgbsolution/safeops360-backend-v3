@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from app.core.face_blur import attesting
 from app.services.copilot import form_drafts, photos, runtime
 from tests.test_safeops_copilot import _Block, _drain, _Final, _make_turn, _usage
 
@@ -18,6 +19,13 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
 
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode()
+
+
+@pytest.fixture(autouse=True)
+def _face_blurred():
+    """These tests send photos the browser has face-blurred (x-face-blur); test_face_blur covers refusal."""
+    with attesting("yunet-2023mar"):
+        yield
 
 
 def test_valid_photos_become_image_blocks():

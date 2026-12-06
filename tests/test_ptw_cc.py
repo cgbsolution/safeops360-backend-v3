@@ -12,8 +12,16 @@ import pytest
 
 from app.services import ptw_cc as cc
 from app.services import ptw_scan as sc
+from app.core.face_blur import attesting
 
 NOW = datetime(2026, 11, 23, 6, 0, tzinfo=timezone.utc)  # 11:30 IST
+
+
+@pytest.fixture(autouse=True)
+def _face_blurred():
+    """Scanned photos here were face-blurred in the browser (x-face-blur); test_face_blur covers refusal."""
+    with attesting("yunet-2023mar"):
+        yield
 
 
 def snap(pid: str, status: str = "ACTIVE", *, area: str | None = "a1", type_: str = "GENERAL_COLD",

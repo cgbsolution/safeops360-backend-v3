@@ -5,6 +5,8 @@ python-pptx>=1.0.0
 openpyxl>=3.1.0
 # Knowledge bank text extraction + PTW paper-permit scan fallback.
 pypdf>=4.0
+# JSL paper-permit scan renders PDF pages to images (prebuilt wheels, no system libraries).
+pypdfium2>=4.30
 python-docx>=1.1
 
 # zoneinfo has no tz database on Windows (and on slim Linux images without

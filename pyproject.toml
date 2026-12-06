@@ -25,6 +25,7 @@ dependencies = [
   "python-pptx>=1.0.0", # EHS Scorecard deck export — pure-Python, airgap-safe
   "openpyxl>=3.1.0",    # ERM report Excel (.xlsx) export (§10f)
   "pypdf>=4.0",         # Knowledge bank text extraction + PTW paper-permit scan fallback
+  "pypdfium2>=4.30",    # JSL paper-permit scan: renders PDF pages so they are read like photos (Apache-2.0 / BSD)
   "python-docx>=1.1"    # Knowledge bank DOCX text extraction
 ]
 

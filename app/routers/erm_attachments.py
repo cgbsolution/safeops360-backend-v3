@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.face_blur import require_face_blur
 from app.core.db import get_db
 from app.core.deps import get_current_user
 from app.models.erm import EnterpriseRisk
@@ -125,6 +126,7 @@ async def upload_risk_attachment(
         storage_path = build_risk_storage_path(
             risk_id=risk_id, category=init.category, file_name=init.fileName
         )
+        require_face_blur(storage_path, init.mimeType)  # DPDP: photos must be face-blurred on the device
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
@@ -267,6 +269,7 @@ async def upload_control_attachment(
         storage_path = build_control_storage_path(
             control_id=control_id, category=init.category, file_name=init.fileName
         )
+        require_face_blur(storage_path, init.mimeType)  # DPDP: photos must be face-blurred on the device
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
