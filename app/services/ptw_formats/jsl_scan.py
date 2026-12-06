@@ -494,7 +494,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     for key, src in (("receiver", "receiver"), ("issuer", "issuer"), ("areaIncharge", "areaIncharge")):
         name = (front["declaration"].get(src) or {}).get("name") or (front["closure"].get(src) or {}).get("name") \
             or ((back.get("verified") or {}).get(src) or {}).get("name")
-        mt = base.match_name(name, m.users) if name else base.Match(None, None, 0.0, reason="blank")
+        mt = base.match_person(name, m.users) if name else base.Match(None, None, 0.0, reason="blank")
         people[key] = {"text": name, "userId": mt.id, "name": mt.name, "score": round(mt.score, 2),
                        "status": "ok" if mt.id else ("blank" if not name else "unresolved"),
                        "reason": mt.reason, "candidates": mt.candidates}
@@ -502,9 +502,9 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     # Persons on the job → users where a name matches.
     persons = []
     for p in front.get("persons") or []:
-        mt = base.match_name(p["name"], m.users)
+        mt = base.match_person(p["name"], m.users)
         persons.append({"name": p["name"], "userId": mt.id, "matchedName": mt.name, "htFit": p["htFit"],
-                        "confidence": round(p["c"], 2)})
+                        "confidence": round(p["c"], 2), "candidates": [] if mt.id else mt.candidates})
 
     # Gas rows: the time on the paper + the permit's start date.
     day = (front.get("validFrom") or "")[:10] or None

@@ -57,9 +57,12 @@ CALL_TIMEOUT_S = 20.0                  # the browser proxy gives up at 26 s
 TEXT_FALLBACK_MIN_LEFT_S = 6.0
 MAX_TOKENS = 3000
 LOW_CONFIDENCE = 0.7
+OTHER_PLANT_WARNING = "The form names plant"
 
 PERMIT_TYPES = ("HOT_WORK", "CONFINED_SPACE", "WORK_AT_HEIGHT", "EXCAVATION",
                 "ELECTRICAL_LOTO", "LIFTING", "GENERAL_COLD")
+# Main permit type when several are ticked: first in this order.
+TYPE_PRIORITY = ("CONFINED_SPACE", "HOT_WORK", "ELECTRICAL_LOTO", "WORK_AT_HEIGHT", "EXCAVATION", "LIFTING", "GENERAL_COLD")
 HAZARDS = ("HOT_WORK", "CONFINED_SPACE", "WORK_AT_HEIGHT", "FRAGILE_ROOF", "EXCAVATION",
            "ELECTRICAL_LOTO", "LIFTING", "CIVIL", "GENERAL")
 CREW_ROLES = ("OPERATOR", "HELPER", "SUPERVISOR", "TECHNICIAN", "WORKER", "CONTRACTOR")
@@ -106,6 +109,10 @@ Respond with ONLY one JSON object, no prose, shaped exactly like this:
 
 Field keys (use these exactly): {", ".join(SCALAR_FIELDS)}.
 - permitType value: one of {", ".join(PERMIT_TYPES)} (the main ticked/printed permit type). Cold work / general work = GENERAL_COLD.
+  When several work types are ticked, the main type is the first ticked in this order: CONFINED_SPACE, HOT_WORK,
+  ELECTRICAL_LOTO, WORK_AT_HEIGHT, EXCAVATION, LIFTING, GENERAL_COLD; the others go in extraHazards.
+  Electrical shutdown / isolation = ELECTRICAL_LOTO. Work ON an EOT crane or its gantry (maintenance on the crane
+  itself) is WORK_AT_HEIGHT, not LIFTING; LIFTING is only lifting or shifting a load with a crane, hoist or rigging.
 - extraHazards: other hazard boxes ticked besides the main type, codes from {", ".join(HAZARDS)}.
 - validFrom / validTo value: "YYYY-MM-DDTHH:MM" in the local time written on the form. Dates on these
   forms are day-first (DD/MM/YYYY). If the year is missing or illegible use null.
@@ -506,12 +513,23 @@ def normalise_extraction(data: dict[str, Any]) -> Extraction:
 
     eh = data.get("extraHazards") if isinstance(data.get("extraHazards"), dict) else {"value": data.get("extraHazards")}
     base = fields["permitType"].value
-    base_hazard = {"GENERAL_COLD": "GENERAL"}.get(base or "", base)
     extra = []
     for h in eh.get("value") or []:
         code = (_clean_str(h, 40) or "").upper().replace(" ", "_")
-        if code in HAZARDS and code != base_hazard and code not in extra:
+        if code in HAZARDS and code not in extra:
             extra.append(code)
+    # Several work types ticked: the main type is the most demanding one (the reader does not
+    # always follow that rule), the rest stay as extra hazards.
+    if base:
+        main = min([base] + [h for h in extra if h in PERMIT_TYPES], key=TYPE_PRIORITY.index)
+        if main != base:
+            was = {"GENERAL_COLD": "GENERAL"}.get(base, base)
+            if was not in extra:
+                extra.append(was)
+            fields["permitType"] = FieldVal(main, fields["permitType"].text, fields["permitType"].confidence)
+            base = main
+    base_hazard = {"GENERAL_COLD": "GENERAL"}.get(base or "", base)
+    extra = [h for h in extra if h != base_hazard]
 
     crew = []
     for c in data.get("crew") or []:
@@ -626,6 +644,55 @@ def match_name(query: str | None, options: list[tuple[str, str]], *, threshold: 
     return Match(i, n, s)
 
 
+# People are never matched on spelling likeness: "Rakesh Kumar" and "Ramesh Kumar" are two
+# different people, and a wrong issuer or receiver on a permit is a safety fault. Look-alikes
+# are only offered as suggestions for the user to pick.
+PERSON_SUGGEST_MIN = 0.72
+
+
+def person_score(query: str, candidate: str) -> float:
+    """1.0 same name; 0.97 same words in another order; 0.95 same letters spaced differently
+    ("Ram Kumar" / "Ramkumar"); 0.9 the same name written with initials ("R. Kumar"); else 0."""
+    q, c = norm_name(query), norm_name(candidate)
+    if not q or not c:
+        return 0.0
+    if q == c:
+        return 1.0
+    qt, ct = q.split(), c.split()
+    if sorted(qt) == sorted(ct):
+        return 0.97
+    if q.replace(" ", "") == c.replace(" ", ""):
+        return 0.95
+    if _initials_match(qt, ct):
+        return 0.9
+    return 0.0
+
+
+def match_person(query: str | None, options: list[tuple[str, str]]) -> Match:
+    """The one user whose name is the written name (see person_score). Unresolved when no user
+    has that name, or more than one does; similar names come back as candidates."""
+    if not query:
+        return Match(None, None, 0.0, reason="blank")
+    sure = sorted(((person_score(query, n), i, n) for i, n in options), key=lambda x: -x[0])
+    sure = [x for x in sure if x[0] > 0]
+    if sure:
+        best = sure[0][0]
+        top = [x for x in sure if x[0] == best]
+        if len({i for _, i, _ in top}) == 1:
+            s, i, n = top[0]
+            return Match(i, n, s)
+        return Match(None, None, best, [{"id": i, "name": n} for _, i, n in top[:5]],
+                     "more than one user has this name")
+    near = sorted(((name_score(query, n), i, n) for i, n in options), key=lambda x: -x[0])
+    cands = [{"id": i, "name": n} for s, i, n in near[:3] if s >= PERSON_SUGGEST_MIN]
+    return Match(None, None, near[0][0] if near else 0.0, cands, "no user with this name")
+
+
+def _a(noun: str) -> str:
+    """'an area', 'a department', 'a user' (a 'u' that sounds like 'you' takes 'a')."""
+    return f"{'an' if noun[:1].lower() in 'aeio' else 'a'} {noun}"
+
+
 # ── draft assembly (pure) ────────────────────────────────────────────────────
 @dataclass
 class Masters:
@@ -686,13 +753,13 @@ def build_draft(ex: Extraction, m: Masters) -> dict[str, Any]:
             draft[draft_key] = v[:_MAX_LEN[draft_key]] if isinstance(v, str) and draft_key in _MAX_LEN else v
         row(key, fv.value, fv.value, fv.confidence)
 
-    def resolved(key: str, draft_key: str, options: list[tuple[str, str]], what: str) -> None:
+    def resolved(key: str, draft_key: str, options: list[tuple[str, str]], what: str, *, person: bool = False) -> None:
         fv = f[key]
         query = fv.value if isinstance(fv.value, str) else fv.text
         if not query:
             row(key, None, None, 0.0)
             return
-        mt = match_name(query, options)
+        mt = match_person(query, options) if person else match_name(query, options)
         if mt.id:
             draft[draft_key] = mt.id
             row(key, mt.id, mt.name, fv.confidence * mt.score,
@@ -701,7 +768,8 @@ def build_draft(ex: Extraction, m: Masters) -> dict[str, Any]:
             unresolved.append({"field": key, "label": SCALAR_FIELDS[key], "text": query, "reason": mt.reason,
                                "candidates": mt.candidates})
             row(key, None, None, fv.confidence, status="unresolved",
-                note=f"Could not match '{query}' to a {what} ({mt.reason}). Pick it on the form.")
+                note=f"Could not match '{query}' to {_a(what)} ({mt.reason}). Pick it on the form.")
+            review[-1]["candidates"] = mt.candidates
 
     t = f["permitType"]
     if t.value:
@@ -710,7 +778,7 @@ def build_draft(ex: Extraction, m: Masters) -> dict[str, Any]:
     plain("paperPermitNumber", None)
     plant_text = f["plant"].text
     if plant_text and m.plant_name and name_score(plant_text, m.plant_name) < 0.6:
-        warnings.append(f"The form names plant '{plant_text}', but the permit is being raised at {m.plant_name}.")
+        warnings.append(f"{OTHER_PLANT_WARNING} '{plant_text}', but the permit is being raised at {m.plant_name}.")
     row("plant", m.plant_id, m.plant_name, f["plant"].confidence if plant_text else 1.0,
         status="ok", note="Permits are raised at the plant selected on the form.")
     resolved("department", "departmentId", m.departments, "department of this plant")
@@ -727,10 +795,10 @@ def build_draft(ex: Extraction, m: Masters) -> dict[str, Any]:
         warnings.append("Valid To is not after Valid From on the scan. Check the dates.")
     plain("workOrderNumber", "workOrderNumber")
     resolved("contractor", "contractorCompanyId", m.contractors, "registered contractor")
-    resolved("issuerName", "issuerId", m.users, "user")
-    resolved("receiverName", "receiverId", m.users, "user")
-    resolved("fireWatchName", "fireWatchPersonId", m.users, "user")
-    resolved("standbyName", "standbyPersonId", m.users, "user")
+    resolved("issuerName", "issuerId", m.users, "user", person=True)
+    resolved("receiverName", "receiverId", m.users, "user", person=True)
+    resolved("fireWatchName", "fireWatchPersonId", m.users, "user", person=True)
+    resolved("standbyName", "standbyPersonId", m.users, "user", person=True)
     plain("rescuePlan", "rescuePlan")
     plain("weatherConditions", "weatherConditionsAtIssue")
     plain("windSpeedKmh", "windSpeedKmh")
@@ -747,9 +815,9 @@ def build_draft(ex: Extraction, m: Masters) -> dict[str, Any]:
 
     crew_rows, crew_ids, crew_review = [], set(), []
     for c in ex.crew:
-        mt = match_name(c["name"], m.users)
+        mt = match_person(c["name"], m.users)
         crew_review.append({"name": c["name"], "role": c["role"], "confidence": round(c["confidence"] * (mt.score if mt.id else 1), 2),
-                            "matchedName": mt.name})
+                            "matchedName": mt.name, "candidates": [] if mt.id else mt.candidates})
         if mt.id and mt.id not in crew_ids and mt.id != draft.get("standbyPersonId"):
             crew_ids.add(mt.id)
             crew_rows.append({"userId": mt.id, "role": c["role"]})
@@ -808,3 +876,61 @@ async def load_masters(db: AsyncSession, plant_id: str, user_id: str) -> Masters
         contractors=[(a, n) for a, n in contractors], users=[(a, n) for a, n in users],
         current_user_id=user_id,
     )
+
+
+# ── which plant the paper belongs to (async) ─────────────────────────────────
+PLANT_SUGGEST_MIN = 0.85
+
+
+def plant_score(text: str | None, names: list[str]) -> float:
+    """How well the plant written on the paper names one of `names` (plant name, or the
+    organisation printed on the plant's own permit format). A name whose every word is on
+    the paper ("Jindal Stainless Limited Hisar Plant HRD & CRD") counts as a match."""
+    best = 0.0
+    tt = set(norm_name(text).split())
+    for n in names:
+        if not n:
+            continue
+        best = max(best, name_score(text or "", n))
+        nt = norm_name(n).split()
+        if len(nt) >= 2 and all(t in tt for t in nt):
+            best = max(best, 0.9)
+    return best
+
+
+async def suggest_plant(db: AsyncSession, plant_text: str | None, current_plant_id: str,
+                        user_id: str) -> dict[str, Any] | None:
+    """The plant the paper names, when that is not the plant the permit is being raised at and
+    the user may raise permits there. None when the paper names no plant, names the current one,
+    or more than one plant fits equally well."""
+    if not plant_text:
+        return None
+    from app.models.plant import Plant  # noqa: PLC0415
+    from app.services.permissions import PermissionContext, can  # noqa: PLC0415
+    from app.services.ptw_formats import format_for_plant_code, get_format  # noqa: PLC0415
+
+    rows = (await db.execute(
+        select(Plant.id, Plant.name, Plant.code).where(Plant.archivedAt.is_(None))
+    )).all()
+    scored: list[tuple[float, str, str, str | None]] = []
+    current = 0.0
+    for pid, name, code in rows:
+        fcode = format_for_plant_code(code)
+        module = get_format(fcode)
+        names = [name]
+        if module is not None:
+            names.append((module.definition().get("header") or {}).get("organisation") or "")
+        s = plant_score(plant_text, names)
+        if pid == current_plant_id:
+            current = s
+        else:
+            scored.append((s, pid, name, fcode if module is not None else None))
+    scored.sort(key=lambda x: -x[0])
+    if not scored or scored[0][0] < PLANT_SUGGEST_MIN or scored[0][0] <= current:
+        return None
+    if len(scored) > 1 and scored[1][0] >= scored[0][0] - 0.02:
+        return None
+    s, pid, name, fcode = scored[0]
+    if not (await can(db, user_id, "PTW.CREATE", PermissionContext(plant_id=pid))).allowed:
+        return None
+    return {"id": pid, "name": name, "format": fcode}

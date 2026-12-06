@@ -204,9 +204,15 @@ async def scan_paper_permit(
         return {"ok": False, "reason": "not_a_permit",
                 "message": "This does not look like a permit-to-work form. Check the photo and try again."}
     result = scan_svc.build_draft(ex, masters)
+    # A paper from another plant (a JSL Hisar permit scanned while raising at another plant):
+    # its people, department and area can only be matched at its own plant, so offer that one.
+    suggestion = await scan_svc.suggest_plant(db, ex.fields["plant"].text, body.plantId, user.id)
+    if suggestion:  # the review shows it as a banner with the way to move there
+        result["warnings"] = [w for w in result["warnings"] if not w.startswith(scan_svc.OTHER_PLANT_WARNING)]
     return {
         "ok": True,
         **result,
+        "plantSuggestion": suggestion,
         "source": {"kind": "pdf" if method != "vision" else "images", "files": len(files),
                    "textOnly": method == "pdf_text"},
     }

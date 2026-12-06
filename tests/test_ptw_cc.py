@@ -318,6 +318,63 @@ def test_match_name():
     assert sc.match_name("Furnace 2", areas).id == "a1"
 
 
+def test_match_person_never_picks_a_lookalike():
+    # A wrong issuer or receiver on a permit is a safety fault: one letter apart is another person.
+    users = [("u1", "Ramesh Kumar"), ("u2", "Harish Chandra"), ("u3", "Suresh Yadav"), ("u4", "Ram Kumar"),
+             ("u5", "Amit Singh"), ("u6", "Amit Singh")]
+    m = sc.match_person("Rakesh Kumar", users)
+    assert m.id is None and m.reason == "no user with this name"
+    assert [c["name"] for c in m.candidates][:1] == ["Ramesh Kumar"]   # offered, not picked
+    assert sc.match_person("Harish Chand", users).id is None            # not "Harish Chandra"
+    assert sc.match_person("Shri Suresh Yadav", users).id == "u3"       # honorific ignored
+    assert sc.match_person("YADAV SURESH", users).id == "u3"            # word order
+    assert sc.match_person("Ramkumar", users).id == "u4"                # spacing
+    assert sc.match_person("S. Yadav", users).id == "u3"                # unique initial
+    assert sc.match_person("R. Kumar", users).id is None                # Ramesh or Ram: not unique
+    twins = sc.match_person("Amit Singh", users)
+    assert twins.id is None and twins.reason == "more than one user has this name" and len(twins.candidates) == 2
+    assert sc.match_person(None, users).reason == "blank"
+
+
+def test_build_draft_offers_lookalike_people_without_picking_them():
+    reply = json.loads(json.dumps(MODEL_REPLY))
+    reply["fields"]["receiverName"] = {"value": "Rakesh Kumar", "confidence": 0.9}
+    reply["fields"]["area"] = {"value": "HRD Finishing Bay", "confidence": 0.9}
+    reply["crew"] = [{"name": "Rajesh Kumaar", "role": "worker", "confidence": 0.8}]
+    out = sc.build_draft(sc.normalise_extraction(reply), MASTERS)
+    d = out["draft"]
+    assert "receiverId" not in d and "workCrew" not in d
+    f = {x["key"]: x for x in out["fields"]}
+    assert f["receiverName"]["status"] == "unresolved"
+    assert [c["name"] for c in f["receiverName"]["candidates"]] == ["Rajesh Kumar"]
+    assert "to a user (no user with this name)" in f["receiverName"]["note"]
+    assert "to an area of this plant" in f["area"]["note"]
+    assert out["lists"]["crew"][0]["matchedName"] is None
+    assert out["lists"]["crew"][0]["candidates"][0]["name"] == "Rajesh Kumar"
+
+
+def test_main_permit_type_is_the_most_demanding_ticked():
+    # EOT crane maintenance under an electrical shutdown: read as work at height + electrical.
+    reply = json.loads(json.dumps(MODEL_REPLY))
+    reply["fields"]["permitType"] = {"value": "WORK_AT_HEIGHT", "text": "EOT Crane Gantry", "confidence": 0.9}
+    reply["extraHazards"] = {"value": ["ELECTRICAL_LOTO"], "confidence": 0.9}
+    ex = sc.normalise_extraction(reply)
+    assert ex.fields["permitType"].value == "ELECTRICAL_LOTO" and ex.extra_hazards == ["WORK_AT_HEIGHT"]
+    reply["fields"]["permitType"] = {"value": "GENERAL_COLD", "confidence": 0.9}
+    reply["extraHazards"] = {"value": ["HOT_WORK", "GENERAL"], "confidence": 0.9}
+    ex = sc.normalise_extraction(reply)
+    assert ex.fields["permitType"].value == "HOT_WORK" and ex.extra_hazards == ["GENERAL"]
+
+
+def test_plant_score_recognises_the_paper_plant():
+    org = "Jindal Stainless Limited, Hisar"
+    assert sc.plant_score("Jindal Stainless Limited, Hisar", ["J - Stainless Steel Works", org]) >= sc.PLANT_SUGGEST_MIN
+    assert sc.plant_score("Jindal Stainless Limited Hisar Plant - HRD & CRD", ["X", org]) >= sc.PLANT_SUGGEST_MIN
+    assert sc.plant_score("Jindal Stainless Limited, Hisar",
+                          ["Meridian North Works — Integrated Manufacturing Unit"]) < sc.PLANT_SUGGEST_MIN
+    assert sc.plant_score(None, [org]) == 0.0
+
+
 MODEL_REPLY = {
     "isPermit": True,
     "fields": {

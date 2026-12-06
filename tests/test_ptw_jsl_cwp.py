@@ -368,6 +368,18 @@ def test_build_review():
     assert jsl_cwp.clean_record(r["record"])["workTypes"] == ["HOT_WORK", "WORK_AT_HEIGHT"]
 
 
+def test_build_review_never_picks_a_lookalike_signatory():
+    raw = _front_raw()
+    raw["declaration"]["receiver"]["name"] = "Rakesh Kumar"      # the plant has Ramesh Kumar, a different man
+    raw["persons"] = [{"name": "Rakesh Kumar", "htFit": True, "c": 0.9}]
+    r = jsl_scan.build_review(jsl_scan.normalise_front(raw), jsl_scan.normalise_back({}), _masters())
+    rec = r["people"]["receiver"]
+    assert rec["userId"] is None and rec["status"] == "unresolved"
+    assert [c["name"] for c in rec["candidates"]] == ["Ramesh Kumar"]
+    assert r["people"]["issuer"]["userId"] == "u2"                # "B. Singh": the only Singh
+    assert r["record"]["persons"][0]["userId"] is None
+
+
 def test_build_review_without_back_side():
     r = jsl_scan.build_review(jsl_scan.normalise_front(_front_raw()), jsl_scan.normalise_back({}), _masters())
     assert any("back side" in w for w in r["warnings"])
