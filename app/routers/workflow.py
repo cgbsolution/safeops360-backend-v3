@@ -494,6 +494,14 @@ async def repair_orphan(
         return {"repaired": False, "reason": f"instance status is {instance.status}"}
     if not instance.currentStepId:
         return {"repaired": False, "reason": "no current step"}
+    if module == "PTW":
+        # A JSL paper permit waits at its closure step with no task on purpose: it is
+        # closed by scanning the closed paper, not by anyone acting in the tool.
+        from app.services.ptw_formats import service as ptw_formats  # noqa: PLC0415
+
+        rec = await ptw_formats.load_record(db, record_id)
+        if rec is not None and rec.source == "PAPER_SCAN":
+            return {"repaired": False, "reason": "paper permit: closed from the scanned paper"}
 
     pending_rows = (
         await db.execute(

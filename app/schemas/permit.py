@@ -515,6 +515,8 @@ PERMIT_ATTACHMENT_CATEGORIES = {
     # The photographed / PDF paper permit a digital permit was raised from
     # (POST /api/ptw/scan → wizard → attached after create). TEXT column, no DDL.
     "SOURCE_SCAN",
+    # The closed paper permit scanned to close a paper permit (close-from-paper).
+    "CLOSURE_SCAN",
 }
 
 

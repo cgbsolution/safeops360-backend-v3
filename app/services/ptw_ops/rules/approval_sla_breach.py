@@ -41,7 +41,8 @@ def breached(snap: Snapshot, p: PermitView) -> bool:
 def evaluate(snap: Snapshot) -> list[ExceptionDraft]:
     out = []
     for p in snap.permits:
-        if not is_open(p) or p.step not in steps.PIPELINE_BY_KEY or p.step == steps.ACTIVE:
+        # A paper permit is approved on paper: nothing waits on a step in the tool.
+        if not is_open(p) or p.step not in steps.PIPELINE_BY_KEY or p.step == steps.ACTIVE or p.onPaper:
             continue
         if not breached(snap, p):
             continue

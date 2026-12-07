@@ -126,6 +126,15 @@ def test_gas_rules():
     assert codes(snap("n")) == set()
 
 
+def test_paper_permit_is_not_chased_for_gas_tests_and_says_close_from_the_paper():
+    # A JSL permit digitised from paper keeps its gas tests on the paper: the tool cannot
+    # tell one is missing. Once its validity passes it is closed by scanning the paper.
+    assert codes(snap("pp", gasTestRequired=True, onPaper=True)) == set()
+    assert cc.gas_state(snap("pp", gasTestRequired=True, onPaper=True), NOW) == "N/A"
+    out = cc.evaluate_permit(snap("pe", status="EXPIRED", start=-300, end=-30, onPaper=True), NOW)
+    assert [e.code for e in out] == ["EXPIRED_NOT_CLOSED"] and "scanning the closed paper" in (out[0].detail or "")
+
+
 def test_evaluate_orders_worst_first():
     ex, _ = cc.evaluate([
         snap("low", status="APPROVED", start=-5, area="q"),

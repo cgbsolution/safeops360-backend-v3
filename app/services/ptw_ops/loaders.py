@@ -108,6 +108,12 @@ def _permit_sql(s: dict[str, bool]) -> str:
         "WHERE f.\"permitId\" = p.id AND jsonb_typeof(pe) = 'object' AND COALESCE(pe->>'userId', '') = '') nm ON true"
         if s.get("PermitFormRecord") else "LEFT JOIN LATERAL (SELECT 0 AS named) nm ON true"
     )
+    # A permit digitised from a paper permit is run on paper (gas tests, extensions and
+    # signatures stay on the paper) and is closed by scanning the closed paper.
+    on_paper = (
+        """EXISTS (SELECT 1 FROM "PermitFormRecord" fp WHERE fp."permitId" = p.id AND fp.source = 'PAPER_SCAN')"""
+        if s.get("PermitFormRecord") else "false"
+    )
     # Only schema flags are interpolated — never request input.
     return f"""
 SELECT p.id, p.number, p.type::text AS type, p.status::text AS status, p."plantId", p."areaId",
@@ -125,7 +131,8 @@ SELECT p.id, p.number, p.type::text AS type, p.status::text AS status, p."plantI
        ev.step_at, ev.to_step,
        ctl.controls,
        ce.cert_min, ce.cert_exp, ce.cert_exp7,
-       la.last_act
+       la.last_act,
+       {on_paper} AS on_paper
 FROM "Permit" p
 LEFT JOIN "WorkflowInstance" wi ON wi.module = 'PTW' AND wi."recordId" = p.id
 LEFT JOIN "WorkflowStep" ws ON ws.id = wi."currentStepId"
@@ -222,7 +229,7 @@ async def load_permits(db: AsyncSession, s: dict[str, bool], plant_id: str, now:
             lotoExecutionStatus=r.loto_status, flraRequired=bool(r.flraRequired),
             hasActiveFlra=bool(r.currentActiveFlraId), satisfiedControls=controls,
             crewCertMinExpiry=_utc(r.cert_min), crewCertExpiringCount=int(r.cert_exp or 0),
-            crewCertExpiring7d=int(r.cert_exp7 or 0),
+            crewCertExpiring7d=int(r.cert_exp7 or 0), onPaper=bool(getattr(r, "on_paper", False)),
         )
         p.stepEnteredAt = _step_entered(r, p.step)
         acts = [d for d in (_utc(r.last_act), _utc(r.gas_at), _utc(r.step_at)) if d]

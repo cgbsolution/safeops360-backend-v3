@@ -247,13 +247,15 @@ def _sig(*keys):
     return {k: {"signed": True} for k in keys}
 
 
+# A paper permit is run on paper (client, 2026-12-07): no approval steps in the tool. It
+# starts Active (issued on paper) until the closure is fully signed, then Closed.
 @pytest.mark.parametrize("signed,stage", [
-    ((), "ISSUER"),
-    (("receiver",), "ISSUER"),
-    (("receiver", "issuer"), "AREA_INCHARGE"),
+    ((), "ACTIVE"),
+    (("receiver",), "ACTIVE"),
+    (("receiver", "issuer"), "ACTIVE"),
     (("receiver", "issuer", "areaIncharge"), "ACTIVE"),
-    (("receiver", "issuer", "areaIncharge", "closureReceiver"), "WORK_COMPLETED"),
-    (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer"), "HANDBACK"),
+    (("receiver", "issuer", "areaIncharge", "closureReceiver"), "ACTIVE"),
+    (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer"), "ACTIVE"),
     (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer", "closureAreaIncharge"), "CLOSED"),
     (("receiver", "issuer", "areaIncharge", "closureIssuer"), "ACTIVE"),
 ])
@@ -265,9 +267,12 @@ def test_paper_stage(signed, stage):
 
 def test_paper_stage_notes_odd_signatures():
     _, notes = jsl_cwp.paper_stage(_sig("areaIncharge"))
-    assert any("Issuer did not" in n for n in notes)
-    _, notes = jsl_cwp.paper_stage(_sig("closureReceiver", "closureIssuer", "closureAreaIncharge"))
-    assert any("declaration is not fully signed" in n for n in notes)
+    assert any("Not every declaration signature" in n for n in notes)
+    stage, notes = jsl_cwp.paper_stage(_sig("closureReceiver", "closureIssuer", "closureAreaIncharge"))
+    assert stage == "CLOSED" and any("Not every declaration signature" in n for n in notes)
+    _, notes = jsl_cwp.paper_stage(_sig("receiver", "issuer", "areaIncharge", "closureReceiver"))
+    assert any("only partly signed" in n for n in notes)
+    assert jsl_cwp.paper_stage(_sig("receiver", "issuer", "areaIncharge"))[1] == []
 
 
 # ── scan normalisers ───────────────────────────────────────────────────────
@@ -358,8 +363,8 @@ def test_build_review():
     assert r["record"]["persons"] == [{"name": "Ramesh Kumar", "userId": "u4", "htFit": True}]
     assert [g["phase"] for g in r["record"]["gasLog"]] == ["BEFORE_ISSUE", "RETEST"]
     assert r["record"]["gasLog"][0]["at"] == "2026-12-03T08:45"
-    # Receiver + issuer signed, area in-charge not → the area in-charge approves in the tool.
-    assert r["stage"] == "AREA_INCHARGE"
+    # Receiver + issuer signed, area in-charge not: still issued on paper, no approval in the tool.
+    assert r["stage"] == "ACTIVE"
     assert r["signatures"]["issuer"]["writtenName"] == "B. Singh" and "name" not in r["signatures"]["issuer"]
     assert "writtenName" in r["signatures"]["checklistGasTester"]
     assert r["fields"]["location"]["status"] == "unreadable"
@@ -639,7 +644,7 @@ def test_every_workflow_call_passes_the_session():
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and isinstance(n.func.value, ast.Name) and n.func.value.id == "workflow_engine"
              and n.func.attr in ("initiate", "initiate_at")]
-    assert len(calls) >= 3
+    assert len(calls) >= 2
     for c in calls:
         assert c.args and isinstance(c.args[0], ast.Name) and c.args[0].id == "db", ast.unparse(c)
 
@@ -695,14 +700,15 @@ def test_validity_issue_digital_past_is_blocking_error():
     assert vi.as_dict()["blocking"] is True
 
 
-@pytest.mark.parametrize("stage", ["ISSUER", "AREA_INCHARGE"])
-def test_validity_issue_paper_awaiting_approval(stage):
-    vi = jsl_cwp.validity_issue(T0 + timedelta(hours=8), T0 + timedelta(days=2), stage=stage)
-    assert vi and vi.severity == "error" and vi.blocking and "lapsed" in vi.message
+def test_validity_issue_paper_lapsed_is_recorded_not_refused():
+    # Nothing is approved in the tool for a paper permit, so a lapsed one is recorded (and shows
+    # as expired until it is closed from the paper), never refused.
+    vi = jsl_cwp.validity_issue(T0 + timedelta(hours=8), T0 + timedelta(days=2), stage="ACTIVE")
+    assert vi and vi.severity == "warning" and not vi.blocking and "closed from the paper" in vi.message
 
 
 def test_validity_issue_short_window_warns():
-    vi = jsl_cwp.validity_issue(T0 + timedelta(minutes=30), T0, stage="ISSUER")
+    vi = jsl_cwp.validity_issue(T0 + timedelta(minutes=30), T0, stage="DIGITAL")
     assert vi and vi.severity == "warning" and not vi.blocking
     assert "blocking" not in vi.as_dict()
 
@@ -749,3 +755,72 @@ def test_extension_and_resume_treat_stored_times_as_utc():
     assert "replace(tzinfo=timezone.utc)" in decide
     resume = inspect.getsource(ptw.resume_permit)
     assert "permit.validTo.timestamp()" not in resume
+
+
+# ── closing a paper permit from the closed paper ───────────────────────────
+def _all_items(**over):
+    items = {c: "DONE" for c in jsl_cwp.CLOSURE_ITEM_CODES}
+    items.update(over)
+    return items
+
+
+def test_paper_closure_check_needs_every_signature_and_tick():
+    sigs = _sig("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer", "closureAreaIncharge")
+    ok = jsl_cwp.paper_closure_check(sigs, _all_items(), has_loto=True)
+    assert ok["complete"] and ok["outcome"] == "COMPLETED" and ok["missing"] == []
+    no_aic = jsl_cwp.paper_closure_check(_sig("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer"),
+                                         _all_items(), has_loto=True)
+    assert not no_aic["complete"] and no_aic["missing"] == ["Closure: Area In-charge"]
+    no_tick = jsl_cwp.paper_closure_check(sigs, _all_items(HOUSEKEEPING=None), has_loto=False)
+    assert no_tick["missing"] == ["Housekeeping done"]
+    # NA only where the paper allows it: LOTO cannot be NA when isolations were taken.
+    assert jsl_cwp.paper_closure_check(sigs, _all_items(LOTO_REMOVED="NA"), has_loto=True)["missing"] == [
+        "LOTO removed / re-energised by authorised person"]
+    assert jsl_cwp.paper_closure_check(sigs, _all_items(LOTO_REMOVED="NA"), has_loto=False)["complete"]
+    part = jsl_cwp.paper_closure_check(sigs, _all_items(JOB_COMPLETED="NA"), has_loto=False)
+    assert part["complete"] and part["outcome"] == "PARTIALLY_COMPLETED"
+    decl = jsl_cwp.paper_closure_check(_sig("closureReceiver", "closureIssuer", "closureAreaIncharge"), _all_items(),
+                                       has_loto=False)
+    assert decl["missing"] == ["Declaration: Permit Receiver", "Declaration: Permit Issuer", "Declaration: Area In-charge"]
+
+
+def test_closure_review_counts_signatures_given_in_the_tool():
+    # A paper permit digitised before 2026-12-07 may have been approved in the tool: the
+    # issuer's and area in-charge's approvals count, the paper need not carry them again.
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.services.ptw_formats import service as svc
+    t = datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc)
+    permit = SimpleNamespace(workCompletedById=None, workCompletedAt=None, siteVerifiedById=None, siteVerifiedAt=None)
+    held = {"receiver": {"at": "2026-12-04T07:40"}}
+    svc._merge_tool_signatures(held, permit, [SimpleNamespace(step="ISSUER", approverId="u2", decidedAt=t),
+                                              SimpleNamespace(step=svc.AREA_STEP, approverId="u3", decidedAt=t)],
+                               {"u2": "Anil", "u3": "Sunil"})
+    assert held["issuer"]["source"] == "DIGITAL" and held["areaIncharge"]["name"] == "Sunil"
+    row = SimpleNamespace(paperSerialNo="0458", data={"signatures": {"receiver": {"at": "2026-12-04T07:40"}}})
+    review = {"paperSerialNo": "0458", "closure": {"items": _all_items()}, "signatures": {
+        "receiver": {"signed": True}, "issuer": {"signed": False}, "areaIncharge": {"signed": False},
+        "closureReceiver": {"signed": True}, "closureIssuer": {"signed": True}, "closureAreaIncharge": {"signed": True}}}
+    assert not svc.closure_review(SimpleNamespace(), row, review)["check"]["complete"]   # paper record only
+    out = svc.closure_review(SimpleNamespace(), row, review, held)
+    assert out["check"]["complete"] and out["signatures"]["issuer"]["fromPermit"]
+
+
+def test_closure_review_merges_the_permit_and_checks_the_paper_number():
+    from types import SimpleNamespace
+
+    from app.services.ptw_formats import service as svc
+    row = SimpleNamespace(paperSerialNo="0461", data={
+        "loto": {"rows": [{"control": "x"}]},
+        "signatures": {"receiver": {"at": "2026-12-04T07:40", "writtenName": "Rakesh"},
+                       "issuer": {"at": "2026-12-04T07:55"}, "areaIncharge": {"at": "2026-12-04T08:00"}}})
+    review = {"paperSerialNo": "461", "closure": {"items": _all_items()}, "signatures": {
+        "receiver": {"signed": False}, "issuer": {"signed": False}, "areaIncharge": {"signed": False},
+        "closureReceiver": {"signed": True, "at": "2026-12-04T17:40"}, "closureIssuer": {"signed": True},
+        "closureAreaIncharge": {"signed": True, "at": "2026-12-04T17:55", "writtenName": "Sunil"}}}
+    out = svc.closure_review(SimpleNamespace(), row, review)
+    assert out["check"]["complete"] and out["warnings"] == []           # 461 is 0461
+    assert out["signatures"]["receiver"]["fromPermit"] and out["signatures"]["closureAreaIncharge"]["at"] == "2026-12-04T17:55"
+    out = svc.closure_review(SimpleNamespace(), row, {**review, "paperSerialNo": "0462"})
+    assert any("no. 0462" in w for w in out["warnings"])

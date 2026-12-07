@@ -645,7 +645,7 @@ def check_record(rec: dict[str, Any], *, valid_from: Any = None, valid_to: Any =
 LOCAL_TZ = timezone(timedelta(minutes=330))  # the plant's clock (India)
 # Stages that still need approving and accepting in the tool: the permit must
 # still be valid then, or it can be approved but never activated.
-STAGES_ACTIVATED_IN_TOOL = ("DIGITAL", "ISSUER", "AREA_INCHARGE")
+STAGES_ACTIVATED_IN_TOOL = ("DIGITAL",)
 SHORT_VALIDITY_MIN = 60
 
 
@@ -677,9 +677,9 @@ def validity_issue(valid_to: datetime | None, now: datetime, *, stage: str = "DI
                                             "may not finish before it runs out.", "warning")
         return None
     if stage == "ACTIVE" and left_min <= 0:
-        return Issue("workDescription", f"This permit's validity ended on {when}. It will be recorded as issued and "
-                                        "then marked expired. If the work is finished, digitise it with the closure "
-                                        "signatures instead.", "warning")
+        return Issue("workDescription", f"This permit's validity ended on {when}. It is recorded as issued on paper "
+                                        "and shows as expired until it is closed from the paper. If the work is "
+                                        "finished, scan the paper with its closure signatures instead.", "warning")
     return None
 
 
@@ -711,6 +711,37 @@ def closure_blocker(items: dict[str, Any] | None, *, outcome: str, has_loto: boo
     return None
 
 
+# ── closing a paper permit from the closed paper ──────────────────────────
+DECLARATION_KEYS = (("receiver", "Declaration: Permit Receiver"), ("issuer", "Declaration: Permit Issuer"),
+                    ("areaIncharge", "Declaration: Area In-charge"))
+CLOSURE_SIGNATURE_KEYS = (("closureReceiver", "Closure: Permit Receiver"), ("closureIssuer", "Closure: Permit Issuer"),
+                          ("closureAreaIncharge", "Closure: Area In-charge"))
+
+
+def paper_closure_check(signatures: dict[str, Any], items: dict[str, Any] | None, *,
+                        has_loto: bool) -> dict[str, Any]:
+    """Is the closed paper complete enough to close the permit? Every signature on the
+    permit (declaration and closure) and every closure tick (Done, or NA where the paper
+    allows it). `signatures` are those already on the record merged with the scan's."""
+    items = {k: (str(v).upper() if v else None) for k, v in (items or {}).items()}
+    rows: list[dict[str, Any]] = []
+    for key, label in (*DECLARATION_KEYS, *CLOSURE_SIGNATURE_KEYS):
+        s = signatures.get(key) or {}
+        rows.append({"key": key, "label": label, "ok": bool(s.get("signed")), "kind": "signature"})
+    outcome = "COMPLETED" if items.get("JOB_COMPLETED") == "DONE" else "PARTIALLY_COMPLETED"
+    for c in CLOSURE_ITEMS:
+        ans = items.get(c["code"])
+        ok = ans == "DONE" or (ans == "NA" and ((c.get("naAllowed") and (c["code"] != "LOTO_REMOVED" or not has_loto))
+                                                or (c["code"] == "JOB_COMPLETED")))
+        rows.append({"key": c["code"], "label": c["text"], "ok": ok, "kind": "item", "answer": ans})
+    missing = [r["label"] for r in rows if not r["ok"]]
+    if not missing:
+        b = closure_blocker(items, outcome=outcome, has_loto=has_loto)
+        if b:
+            missing.append(b)
+    return {"rows": rows, "missing": missing, "outcome": outcome, "complete": not missing}
+
+
 def extension_blocker(*, original_valid_to: datetime, current_valid_to: datetime, new_valid_to: datetime,
                       same_workers: bool, crew_changed: bool, gas_needed: bool, gas_retested: bool) -> str | None:
     """'Allowed 4 hours only, and only if the workers are the same.' Gas re-test at every extension."""
@@ -730,37 +761,34 @@ def extension_blocker(*, original_valid_to: datetime, current_valid_to: datetime
 
 # ── paper permits: where a scanned permit starts ──────────────────────────
 def paper_stage(sig: dict[str, Any]) -> tuple[str, list[str]]:
-    """Signatures on the paper → where the digital permit starts (decided with the
-    client 2026-12-03: the digital permit mirrors what is signed)."""
+    """Signatures on the paper → how the digital permit starts.
+
+    A paper permit is run on paper: issued, worked and closed by the signatures on
+    it, so it never goes through the approval steps in the tool (decided with the
+    client 2026-12-07; until then the digital permit mirrored each signature and the
+    missing ones were given in the tool). It starts CLOSED when the closure is fully
+    signed, else ACTIVE (issued on paper), and is closed later by scanning the
+    closed paper (service.close_from_paper)."""
     def signed(k: str) -> bool:
         return bool((sig.get(k) or {}).get("signed"))
 
     notes: list[str] = []
+    if not (signed("receiver") and signed("issuer") and signed("areaIncharge")):
+        notes.append("Not every declaration signature (receiver, issuer, area in-charge) is ticked. The permit is "
+                     "recorded as issued on paper; the signatures are checked again when it is closed from the paper.")
     closure = [signed("closureReceiver"), signed("closureIssuer"), signed("closureAreaIncharge")]
+    if all(closure):
+        return "CLOSED", notes
     if any(closure):
-        if not (signed("issuer") and signed("areaIncharge")):
-            notes.append("The closure is signed but the declaration is not fully signed; the permit is treated as issued on paper.")
-        if all(closure):
-            return "CLOSED", notes
-        if closure[0] and closure[1]:
-            return "HANDBACK", notes
-        if closure[0]:
-            return "WORK_COMPLETED", notes
-        notes.append("The closure is signed by the issuer or area in-charge but not by the receiver; it is treated as not closed.")
-        return "ACTIVE", notes
-    if signed("issuer") and signed("areaIncharge"):
-        return "ACTIVE", notes
-    if signed("issuer"):
-        return "AREA_INCHARGE", notes
-    if signed("areaIncharge"):
-        notes.append("The Area In-charge signed but the Issuer did not; the Issuer approves in the tool first.")
-    return "ISSUER", notes
+        notes.append("The closure is only partly signed, so the permit stays open until the closed paper is scanned.")
+    return "ACTIVE", notes
 
 
 STAGE_LABEL = {
+    # Paper permits start ACTIVE or CLOSED; the others are kept for records digitised before 2026-12-07.
     "ISSUER": "Waiting for the Issuer to approve in the tool",
     "AREA_INCHARGE": "Waiting for the Area In-charge to approve in the tool",
-    "ACTIVE": "Active (issued on paper)",
+    "ACTIVE": "Active (issued on paper): closed by scanning the closed paper permit",
     "WORK_COMPLETED": "Work completed (closure signed by the receiver on paper)",
     "HANDBACK": "Handed back (closure signed by receiver and issuer on paper)",
     "CLOSED": "Closed on paper",

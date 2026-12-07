@@ -724,6 +724,16 @@ def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str],
     return out, labels, False
 
 
+async def read_front(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, str]:
+    """The front only (declaration and closure): enough to close a paper permit from the
+    closed paper, at half the cost of reading both sides."""
+    files, labels, rendered = await asyncio.to_thread(prepare, files)
+    raw, method = await base.extract(files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
+                                     max_tokens=MAX_TOKENS_FRONT, label="jsl closure scan", labels=labels,
+                                     timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
+    return raw, ("pdf_pages" if rendered else method)
+
+
 async def read_permit(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, dict, str]:
     """Both calls in parallel. The front is required; a failed back read
     degrades to 'back side not read' rather than failing the scan."""

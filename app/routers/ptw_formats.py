@@ -159,6 +159,12 @@ class _ScanIn(BaseModel):
 
 _NO_AI = ("Reading a scanned permit needs the AI reading service, which is not set up on this server. "
           "Fill the permit in the tool instead.")
+_NO_AI_CLOSE = ("Reading the closed paper needs the AI reading service, which is not set up on this server, so a "
+                "paper permit cannot be closed from its scan here.")
+
+
+class _ScanFilesIn(BaseModel):
+    files: list[_ScanFileIn] = Field(min_length=1, max_length=scan_svc.MAX_IMAGES)
 
 
 @router.post("/formats/jsl/scan")
@@ -223,6 +229,64 @@ async def get_permit_form(
     module = get_format(row.formatCode)
     view = await fmt.record_view(db, permit, row)
     return {**view, "definition": module.definition() if module else None}
+
+
+# ── close a paper permit from the closed paper ─────────────────────────────
+@router.post("/{permit_id}/form/closure-scan")
+async def scan_paper_closure(
+    permit_id: str,
+    body: _ScanFilesIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Read the closed paper: its declaration and closure signatures and closure ticks,
+    merged with the permit, for the person closing it to check. Nothing is saved."""
+    permit = await load_permit_or_403(db, permit_id, user, UPDATE)
+    row = await fmt.load_record(db, permit.id)
+    why = fmt.paper_closable(permit, row)
+    if why:
+        raise HTTPException(status.HTTP_409_CONFLICT, why)
+    if not is_configured():
+        return {"ok": False, "reason": "ai_not_configured", "message": _NO_AI_CLOSE}
+    try:
+        files = scan_svc.decode_files([f.model_dump() for f in body.files])
+        masters = await scan_svc.load_masters(db, permit.plantId, user.id)
+        today = cc_svc.utcnow().astimezone(cc_svc.LOCAL_TZ).date().isoformat()
+        front_raw, method = await jsl_scan.read_front(files, today=today, plant_name=masters.plant_name)
+    except scan_svc.ScanError as e:
+        if e.message == "AI_NOT_CONFIGURED":
+            return {"ok": False, "reason": "ai_not_configured", "message": _NO_AI_CLOSE}
+        if e.status == 422:
+            raise HTTPException(422, e.message) from e
+        return {"ok": False, "reason": "read_failed", "message": e.message}
+    front = jsl_scan.normalise_front(front_raw)
+    if not front.get("isPermit"):
+        return {"ok": False, "reason": "not_a_permit",
+                "message": "This does not look like the front of the JSL Common Work Permit. Photograph the side with "
+                           "the declaration and the closure signatures."}
+    review = jsl_scan.build_review(front, jsl_scan.normalise_back({}), masters, today=today)
+    held = await fmt.held_signatures(db, permit, row)
+    return {"ok": True, **fmt.closure_review(permit, row, review, held),
+            "source": {"kind": "pdf" if method != "vision" else "images", "files": len(files)}}
+
+
+class _CloseFromPaperIn(BaseModel):
+    paperSerialNo: str | None = Field(None, max_length=60)
+    signatures: dict[str, Any] = Field(default_factory=dict)
+    closureItems: dict[str, Any] = Field(default_factory=dict)
+    edited: list[str] = Field(default_factory=list, max_length=40)
+
+
+@router.post("/{permit_id}/form/close-from-paper")
+async def close_paper_permit(
+    permit_id: str,
+    body: _CloseFromPaperIn,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    permit = await load_permit_or_403(db, permit_id, user, UPDATE)
+    row = await fmt.load_record(db, permit.id)
+    return await fmt.close_from_paper(db, user, permit, row, body.model_dump())
 
 
 class _GasTestIn(BaseModel):

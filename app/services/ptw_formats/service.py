@@ -7,11 +7,14 @@ Two ways in, one permit out:
                     (Receiver → Issuer → Area In-charge → Receiver accepts →
                     Receiver declares done → Issuer handback → Area In-charge closes).
   import_paper()    a filled-in paper permit, read by the scan and checked by a
-                    person, becomes the same permit. Its status mirrors what is
-                    signed on the paper (decided with the client 2026-12-03):
-                    unsigned → Issuer approves in the tool; Issuer + Area
-                    In-charge signed → Active; closure signed → Closed. Paper
-                    signatures are recorded as such, never as digital ones.
+                    person, becomes the same permit. A paper permit is run on
+                    paper, so it skips the approval steps in the tool (decided
+                    with the client 2026-12-07): it starts Active (issued on
+                    paper), or Closed when the closure is fully signed.
+                    Paper signatures are recorded as such, never as digital ones.
+  close_from_paper() the closed paper is scanned again (closure_scan_review) and,
+                    once every signature and closure tick is on it, the permit
+                    is closed: work completed, handed back and closed as signed.
 
 Both build an ordinary PermitCreate and go through
 routers.ptw.create_permit_record, so numbering, competency, isolations, gas
@@ -466,17 +469,6 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     dup = await paper_duplicate(db, plant_id, body.get("paperSerialNo"), rec["unit"], vf)
     if dup is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, duplicate_message(body.get("paperSerialNo"), dup))
-    if stage == "ISSUER":
-        # Nobody signed yet: the issuer approves in the tool and must see a complete form.
-        errs = jsl_cwp.errors(issues)
-        if errs:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {
-                "message": "This paper permit is not signed by the issuer yet, so the form must be complete before it "
-                           "goes to them: " + errs[0].message,
-                "issues": [i.as_dict() for i in issues]})
-    if stage in ("ISSUER", "AREA_INCHARGE"):
-        await _require_approver(db, issuer_id, plant_id, "Permit Issuer")
-        await _require_approver(db, aic_id, plant_id, "Area In-charge")
 
     receiver = await db.get(User, receiver_id)
     if receiver is None:
@@ -540,19 +532,21 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     # ── position the workflow and the permit where the paper is ──
     by = names.get(user.id) or "a user"
     comment = f"Signed on paper; digitised from the scanned permit by {by}."
+    if stage != "CLOSED" and not all((sigs_in.get(k) or {}).get("signed") for k in ("receiver", "issuer", "areaIncharge")):
+        comment = (f"Recorded as issued on paper (not every declaration signature was on the scan); digitised by {by}. "
+                   "The signatures are checked again when it is closed from the paper.")
     record_data = {"type": jsl_cwp.WORKFLOW_RECORD_TYPE, "baseType": permit.type.value, "plantId": permit.plantId,
                    "originatorId": permit.originatorId, "issuerId": issuer_id, "receiverId": receiver_id,
                    "areaInchargeId": aic_id, "flraRequired": False}
     common = dict(module="PTW", record_id=permit.id, record_number=permit.number,
                   record_title=permit.scopeOfWork[:120], record_data=record_data, initiator_id=user.id,
                   plant_id=permit.plantId)
-    if stage == "ISSUER":
-        await workflow_engine.initiate(db, **common)
-    else:
-        start = {"AREA_INCHARGE": AREA_STEP, "CLOSED": None}.get(stage, CLOSE_STEP)
-        await workflow_engine.initiate_at(db, **common, start_step_name=start, passed_step_comment=comment)
-        await _apply_paper_state(db, permit, stage, signatures, closure_items, comment, user.id,
-                                 issuer_id=issuer_id, aic_id=aic_id, receiver_id=receiver_id)
+    # No open task: an Active paper permit is closed by scanning the closed paper, not in the tool.
+    start = None if stage == "CLOSED" else CLOSE_STEP
+    await workflow_engine.initiate_at(db, **common, start_step_name=start, passed_step_comment=comment,
+                                      create_task=False)
+    await _apply_paper_state(db, permit, stage, signatures, closure_items, comment, user.id,
+                             issuer_id=issuer_id, aic_id=aic_id, receiver_id=receiver_id)
     await db.flush()
     await db.refresh(permit)
     return {"id": permit.id, "number": permit.number, "status": permit.status.value, "stage": stage,
@@ -562,79 +556,209 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
 async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs: dict[str, Any],
                              closure_items: dict[str, str], comment: str, user_id: str, *,
                              issuer_id: str, aic_id: str, receiver_id: str) -> None:
+    """Bring the permit to `stage` (AREA_INCHARGE … CLOSED) as signed on the paper. Each step
+    is written only if the permit has not passed it yet, so the same call positions a newly
+    digitised permit and closes one digitised earlier (close_from_paper)."""
     def at(key: str) -> datetime:
         return parse_dt((sigs.get(key) or {}).get("at")) or _db(permit.validFrom)
 
+    async def approved(step: str) -> bool:
+        return (await db.execute(select(PermitApproval.id).where(PermitApproval.permitId == permit.id)
+                                 .where(PermitApproval.step == step).where(PermitApproval.decision == "APPROVED")
+                                 .limit(1))).scalar_one_or_none() is not None
+
     issuer_at, aic_at = at("issuer"), at("areaIncharge")
-    db.add(PermitApproval(permitId=permit.id, step="ISSUER", approverId=issuer_id, decision="APPROVED",
-                          comments=comment, decidedAt=issuer_at))
-    permit.issuerApprovedAt = issuer_at
-    permit.precautionsCertifiedAt = issuer_at
-    permit.precautionsCertifiedById = issuer_id
+    if not await approved("ISSUER"):
+        db.add(PermitApproval(permitId=permit.id, step="ISSUER", approverId=issuer_id, decision="APPROVED",
+                              comments=comment, decidedAt=issuer_at))
+    if permit.issuerApprovedAt is None:
+        permit.issuerApprovedAt = issuer_at
+    if permit.precautionsCertifiedAt is None:
+        permit.precautionsCertifiedAt = issuer_at
+        permit.precautionsCertifiedById = issuer_id
     if stage == "AREA_INCHARGE":
         permit.status = PermitStatus.SUBMITTED
         return
-    db.add(PermitApproval(permitId=permit.id, step=AREA_STEP, approverId=aic_id, decision="APPROVED",
-                          comments=comment, decidedAt=aic_at))
-    permit.issuedAt = aic_at
-    permit.issuedById = aic_id
-    permit.activatedAt = aic_at
-    permit.activatedById = receiver_id
-    permit.executionState = PermitExecutionState.IN_PROGRESS
-    permit.status = PermitStatus.ACTIVE
+    if not await approved(AREA_STEP):
+        db.add(PermitApproval(permitId=permit.id, step=AREA_STEP, approverId=aic_id, decision="APPROVED",
+                              comments=comment, decidedAt=aic_at))
+    if permit.issuedAt is None:
+        permit.issuedAt = aic_at
+        permit.issuedById = aic_id
+    if permit.activatedAt is None:
+        permit.activatedAt = aic_at
+        permit.activatedById = receiver_id
     isolations = (await db.execute(select(PermitIsolation).where(PermitIsolation.permitId == permit.id))).scalars().all()
     if "lotoConfirm" in sigs:
         for iso in isolations:
-            iso.isolationVerifiedAt = at("lotoConfirm")
-            iso.isolationVerifiedById = user_id
+            if iso.isolationVerifiedAt is None:
+                iso.isolationVerifiedAt = at("lotoConfirm")
+                iso.isolationVerifiedById = user_id
     if stage == "ACTIVE":
+        permit.executionState = PermitExecutionState.IN_PROGRESS
+        permit.status = PermitStatus.ACTIVE
         return
-    done_at = parse_dt((sigs.get("closureReceiver") or {}).get("at")) or min(_db(permit.validTo), datetime.now(timezone.utc))
-    permit.workCompletedAt = permit.returnedAt = done_at
-    permit.workCompletedById = permit.returnedById = receiver_id
-    permit.outcome = (PermitOutcome.COMPLETED if closure_items.get("JOB_COMPLETED", "DONE") == "DONE"
-                      else PermitOutcome.PARTIALLY_COMPLETED)
-    permit.returnNotes = comment
+    if permit.workCompletedAt is None:
+        done_at = parse_dt((sigs.get("closureReceiver") or {}).get("at")) or min(_db(permit.validTo), datetime.now(timezone.utc))
+        permit.workCompletedAt = permit.returnedAt = done_at
+        permit.workCompletedById = permit.returnedById = receiver_id
+        permit.outcome = (PermitOutcome.COMPLETED if closure_items.get("JOB_COMPLETED", "DONE") == "DONE"
+                          else PermitOutcome.PARTIALLY_COMPLETED)
+        permit.returnNotes = comment
+        for iso in isolations:
+            if iso.restoredAt is None:
+                iso.restoredAt = done_at
+                iso.restoredById = user_id
+    done_at = _db(permit.workCompletedAt)
     permit.executionState = PermitExecutionState.COMPLETED
     permit.closureType = PermitClosureType.WORK_COMPLETED
-    for iso in isolations:
-        iso.restoredAt = done_at
-        iso.restoredById = user_id
     permit.status = PermitStatus.WORK_COMPLETED
     if stage == "WORK_COMPLETED":
         return
-    hb_at = parse_dt((sigs.get("closureIssuer") or {}).get("at")) or done_at
-    permit.siteVerifiedAt = hb_at
-    permit.siteVerifiedById = issuer_id
-    permit.siteVerificationChecklist = {k: True for k in closure_items} or None
+    if permit.siteVerifiedAt is None:
+        permit.siteVerifiedAt = parse_dt((sigs.get("closureIssuer") or {}).get("at")) or done_at
+        permit.siteVerifiedById = issuer_id
+        permit.siteVerificationChecklist = {k: True for k in closure_items} or None
+    hb_at = _db(permit.siteVerifiedAt)
     permit.status = PermitStatus.HANDBACK_INSPECTION
     if stage == "HANDBACK":
         return
     close_at = parse_dt((sigs.get("closureAreaIncharge") or {}).get("at")) or hb_at
-    db.add(PermitApproval(permitId=permit.id, step="CLOSURE", approverId=aic_id, decision="APPROVED",
-                          comments=comment, decidedAt=close_at))
+    if not await approved("CLOSURE"):
+        db.add(PermitApproval(permitId=permit.id, step="CLOSURE", approverId=aic_id, decision="APPROVED",
+                              comments=comment, decidedAt=close_at))
     permit.closedAt = close_at
     permit.closedById = aic_id
     permit.closingRemark = comment
     permit.status = PermitStatus.CLOSED
 
 
-# ── read ───────────────────────────────────────────────────────────────────
-async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecord) -> dict[str, Any]:
-    data = rec_row.data or {}
-    sigs = dict(data.get("signatures") or {})
-    approvals = (await db.execute(
-        select(PermitApproval).where(PermitApproval.permitId == permit.id)
-        .where(PermitApproval.decision == "APPROVED").order_by(PermitApproval.decidedAt)
-    )).scalars().all()
-    extensions = (await db.execute(
-        select(PermitExtension).where(PermitExtension.permitId == permit.id).order_by(PermitExtension.requestedAt)
-    )).scalars().all()
-    ids = [permit.receiverId, permit.issuerId, rec_row.areaInchargeId, permit.workCompletedById,
-           permit.siteVerifiedById, permit.closedById, rec_row.createdById]
-    ids += [a.approverId for a in approvals] + [e.requestedById for e in extensions] + [e.approvedById for e in extensions]
-    names = await _user_names(db, ids)
+# Statuses a paper permit can be closed from by scanning the closed paper. EXPIRED: the
+# scheduler marks an Active permit expired at its To time; the paper closes it all the same.
+PAPER_CLOSABLE = (PermitStatus.SUBMITTED, PermitStatus.APPROVED, PermitStatus.ISSUED, PermitStatus.ACTIVE,
+                  PermitStatus.SUSPENDED, PermitStatus.EXPIRED, PermitStatus.WORK_COMPLETED,
+                  PermitStatus.HANDBACK_INSPECTION)
 
+
+def _same_serial(a: Any, b: Any) -> bool:
+    ka, kb = _serial_key(a), _serial_key(b)
+    return ka is not None and ka == kb
+
+
+def paper_closable(permit: Permit, rec_row: PermitFormRecord | None) -> str | None:
+    """Why this permit cannot be closed from the paper, or None."""
+    if rec_row is None or rec_row.formatCode != jsl_cwp.FORMAT_CODE or rec_row.source != "PAPER_SCAN":
+        return "Only a permit digitised from a paper permit is closed from the paper."
+    if permit.status not in PAPER_CLOSABLE:
+        return f"This permit is {permit.status.value.replace('_', ' ').lower()}, so it cannot be closed."
+    return None
+
+
+def closure_review(permit: Permit, rec_row: PermitFormRecord, review: dict[str, Any],
+                   held: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The closure read from the scanned paper, merged with what the permit already holds
+    (`held`, from held_signatures; the record's paper signatures when not given), for the
+    person closing it to check against the scan (nothing is saved)."""
+    data = rec_row.data or {}
+    held = held if held is not None else (data.get("signatures") or {})
+    sigs: dict[str, Any] = {}
+    for key, _label in (*jsl_cwp.DECLARATION_KEYS, *jsl_cwp.CLOSURE_SIGNATURE_KEYS):
+        read = review["signatures"].get(key) or {}
+        if key in held:  # already on the permit (from the paper when digitised, or given in the tool)
+            sigs[key] = {"signed": True, "at": (held[key] or {}).get("at"), "writtenName": (held[key] or {}).get("writtenName"),
+                         "fromPermit": True}
+        else:
+            sigs[key] = {"signed": bool(read.get("signed")), "at": read.get("at"), "writtenName": read.get("writtenName"),
+                         "fromPermit": False}
+    items = {k: v for k, v in (review.get("closure") or {}).get("items", {}).items()}
+    has_loto = bool((data.get("loto") or {}).get("rows"))
+    check = jsl_cwp.paper_closure_check(sigs, items, has_loto=has_loto)
+    warnings = []
+    read_serial = review.get("paperSerialNo")
+    if rec_row.paperSerialNo and read_serial and not _same_serial(read_serial, rec_row.paperSerialNo):
+        warnings.append(f"This scan is paper permit no. {read_serial}, but this permit was digitised from no. "
+                        f"{rec_row.paperSerialNo}. Scan the right paper, or correct the number if it was misread.")
+    elif rec_row.paperSerialNo and not read_serial:
+        warnings.append(f"The paper permit number could not be read. Check that this is paper no. {rec_row.paperSerialNo}.")
+    return {"paperSerialNo": read_serial, "permitSerialNo": rec_row.paperSerialNo, "signatures": sigs,
+            "closureItems": items, "check": check, "hasLoto": has_loto, "warnings": warnings}
+
+
+async def close_from_paper(db: AsyncSession, user: User, permit: Permit, rec_row: PermitFormRecord,
+                           body: dict[str, Any]) -> dict[str, Any]:
+    """Close a paper permit as signed on the closed paper: the person closing it has checked
+    the scan; every signature and closure tick must be there, and the paper number must be
+    this permit's."""
+    from app.services import workflow_engine  # noqa: PLC0415
+
+    why = paper_closable(permit, rec_row)
+    if why:
+        raise HTTPException(status.HTTP_409_CONFLICT, why)
+    if rec_row.paperSerialNo and not _same_serial(body.get("paperSerialNo"), rec_row.paperSerialNo):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            f"The scanned paper must be paper permit no. {rec_row.paperSerialNo}, this permit's paper.")
+    data = dict(rec_row.data or {})
+    held = dict(data.get("signatures") or {})
+    have = await held_signatures(db, permit, rec_row)
+    sigs_in = body.get("signatures") if isinstance(body.get("signatures"), dict) else {}
+    sigs = {}
+    for key, _label in (*jsl_cwp.DECLARATION_KEYS, *jsl_cwp.CLOSURE_SIGNATURE_KEYS):
+        sigs[key] = {"signed": True} if key in have else {"signed": bool((sigs_in.get(key) or {}).get("signed")),
+                                                          "at": (sigs_in.get(key) or {}).get("at"),
+                                                          "writtenName": (sigs_in.get(key) or {}).get("writtenName")}
+    items = {}
+    for code, v in (body.get("closureItems") or {}).items():
+        if code in jsl_cwp.CLOSURE_ITEM_CODES and str(v or "").upper() in ("DONE", "NA"):
+            items[code] = str(v).upper()
+    has_loto = bool((data.get("loto") or {}).get("rows"))
+    check = jsl_cwp.paper_closure_check(sigs, items, has_loto=has_loto)
+    if not check["complete"]:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {
+            "message": "The closed paper is not complete, so the permit cannot be closed. Missing: "
+                       + "; ".join(check["missing"]) + ".",
+            "missing": check["missing"]})
+    for at_key in [k for k, _ in jsl_cwp.CLOSURE_SIGNATURE_KEYS]:
+        when = parse_dt(sigs[at_key].get("at"))
+        if when is not None and when > datetime.now(timezone.utc) + timedelta(minutes=10):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                "A closure signature time is in the future. Check the dates and times read from the paper.")
+
+    names = await _user_names(db, [permit.receiverId, permit.issuerId, rec_row.areaInchargeId, user.id])
+    who = {"receiver": permit.receiverId, "issuer": permit.issuerId, "areaIncharge": rec_row.areaInchargeId,
+           "closureReceiver": permit.receiverId, "closureIssuer": permit.issuerId,
+           "closureAreaIncharge": rec_row.areaInchargeId}
+    for key, s in sigs.items():
+        if key in have:  # on the paper record already, or given in the tool (shown from there)
+            continue
+        uid = who[key]
+        fallback = _db(permit.validFrom) if not key.startswith("closure") else min(_db(permit.validTo), datetime.now(timezone.utc))
+        held[key] = {"name": names.get(uid or ""), "userId": uid, "at": _iso(parse_dt(s.get("at")) or fallback),
+                     "source": "PAPER", "writtenName": s.get("writtenName")}
+    by = names.get(user.id) or "a user"
+    comment = f"Closed on paper; closed from the scanned closed paper permit by {by}."
+    data["signatures"] = held
+    data["closure"] = {**(data.get("closure") or {}), "receiverItems": items}
+    data["closedFromPaper"] = {"by": user.id, "byName": by, "at": _iso(datetime.now(timezone.utc)),
+                               "paperSerialNo": body.get("paperSerialNo"),
+                               "edited": [str(k)[:40] for k in (body.get("edited") or [])][:40]}
+    rec_row.data = data
+    await _apply_paper_state(db, permit, "CLOSED", held, items, comment, user.id,
+                             issuer_id=permit.issuerId, aic_id=rec_row.areaInchargeId or permit.issuerId,
+                             receiver_id=permit.receiverId)
+    if permit.status == PermitStatus.CLOSED:
+        permit.outcome = PermitOutcome.COMPLETED if check["outcome"] == "COMPLETED" else PermitOutcome.PARTIALLY_COMPLETED
+    await workflow_engine.complete_on_paper(db, module="PTW", record_id=permit.id, actor_id=user.id, comment=comment)
+    await db.flush()
+    await db.refresh(permit)
+    log.info("ptw paper permit %s closed from the paper by %s", permit.number, user.id)
+    return {"id": permit.id, "number": permit.number, "status": permit.status.value, "outcome": permit.outcome.value
+            if permit.outcome else None}
+
+
+# ── read ───────────────────────────────────────────────────────────────────
+def _merge_tool_signatures(sigs: dict[str, Any], permit: Permit, approvals: list[Any], names: dict[str, str]) -> None:
+    """Adds the signatures given in the tool (approvals, work completed, handback) that the
+    record does not already hold from the paper. In place."""
     def digital(key: str, uid: str | None, when: datetime | None) -> None:
         if key not in sigs and uid and when:
             sigs[key] = {"name": names.get(uid), "userId": uid, "at": _iso(when), "source": "DIGITAL"}
@@ -648,6 +772,38 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
             digital("closureAreaIncharge", a.approverId, a.decidedAt)
     digital("closureReceiver", permit.workCompletedById, permit.workCompletedAt)
     digital("closureIssuer", permit.siteVerifiedById, permit.siteVerifiedAt)
+
+
+async def _approved(db: AsyncSession, permit_id: str) -> list[Any]:
+    return list((await db.execute(
+        select(PermitApproval).where(PermitApproval.permitId == permit_id)
+        .where(PermitApproval.decision == "APPROVED").order_by(PermitApproval.decidedAt)
+    )).scalars().all())
+
+
+async def held_signatures(db: AsyncSession, permit: Permit, rec_row: PermitFormRecord) -> dict[str, Any]:
+    """Every signature the permit already holds: from the paper when it was digitised, and
+    given in the tool (a paper permit digitised before 2026-12-07 may have been approved in
+    the tool). Closing from the paper does not ask for these again."""
+    sigs = dict((rec_row.data or {}).get("signatures") or {})
+    approvals = await _approved(db, permit.id)
+    names = await _user_names(db, [a.approverId for a in approvals] + [permit.workCompletedById, permit.siteVerifiedById])
+    _merge_tool_signatures(sigs, permit, approvals, names)
+    return sigs
+
+
+async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecord) -> dict[str, Any]:
+    data = rec_row.data or {}
+    sigs = dict(data.get("signatures") or {})
+    approvals = await _approved(db, permit.id)
+    extensions = (await db.execute(
+        select(PermitExtension).where(PermitExtension.permitId == permit.id).order_by(PermitExtension.requestedAt)
+    )).scalars().all()
+    ids = [permit.receiverId, permit.issuerId, rec_row.areaInchargeId, permit.workCompletedById,
+           permit.siteVerifiedById, permit.closedById, rec_row.createdById]
+    ids += [a.approverId for a in approvals] + [e.requestedById for e in extensions] + [e.approvedById for e in extensions]
+    names = await _user_names(db, ids)
+    _merge_tool_signatures(sigs, permit, approvals, names)
     for s in sigs.values():
         if isinstance(s, dict):
             s["hasImage"] = bool(s.pop("signatureImage", None))
@@ -690,6 +846,9 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
                         for g in clean["gasLog"]],
         "applicableBlocks": jsl_cwp.applicable_blocks(clean["workTypes"]),
         "scanWarnings": (rec_row.scanMeta or {}).get("warnings") if rec_row.source == "PAPER_SCAN" else None,
+        # Paper permits are closed by scanning the closed paper (close_from_paper).
+        "closedFromPaper": data.get("closedFromPaper") if rec_row.source == "PAPER_SCAN" else None,
+        "paperClosable": rec_row.source == "PAPER_SCAN" and paper_closable(permit, rec_row) is None,
         "createdAt": _iso(rec_row.createdAt),
     }
 

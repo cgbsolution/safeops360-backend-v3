@@ -130,6 +130,9 @@ class PermitSnap:
     closureType: str | None = None
     issuedAt: datetime | None = None
     activatedAt: datetime | None = None
+    # Digitised from a paper permit (JSL): run on paper, so its gas re-tests and
+    # extensions are on the paper, and it is closed by scanning the closed paper.
+    onPaper: bool = False
 
     @property
     def gas_required(self) -> bool:
@@ -204,8 +207,9 @@ def simops_severity(a: PermitSnap, b: PermitSnap) -> str:
 
 
 def gas_state(s: PermitSnap, now: datetime) -> str:
-    """N/A | MISSING | OVERDUE | DUE | OK — only meaningful on ACTIVE permits."""
-    if not s.gas_required or s.status != "ACTIVE":
+    """N/A | MISSING | OVERDUE | DUE | OK — only meaningful on ACTIVE permits. N/A on a paper
+    permit: its gas tests are kept on the paper, so the tool cannot tell one is missing."""
+    if not s.gas_required or s.status != "ACTIVE" or s.onPaper:
         return "N/A"
     if s.lastGasAt is None:
         return "MISSING"
@@ -232,7 +236,8 @@ def evaluate_permit(s: PermitSnap, now: datetime) -> list[CCException]:
         over = -remaining
         add("EXPIRED_NOT_CLOSED", "critical",
             f"Validity ended {fmt_minutes(over)} ago and the permit is not closed",
-            detail=("Auto-expired. Close it out or withdraw it." if s.expired_open
+            detail=("Run on paper: close it by scanning the closed paper on the permit page." if s.onPaper
+                    else "Auto-expired. Close it out or withdraw it." if s.expired_open
                     else f"Still {s.status.lower()} past its validity."),
             at=s.validTo, minutes=over)
     elif s.status in WORKING_STATUSES and remaining <= EXPIRING_WINDOW_MIN:
@@ -360,6 +365,7 @@ def build_payload(
             "simopsWith": sorted(number_by_id[o] for o in pairs.get(s.id, set()) if o in number_by_id),
             "flags": sorted(set(codes_by_permit.get(s.id, []))),
             "worstSeverity": worst_by_permit.get(s.id),
+            "onPaper": s.onPaper,
         }
 
     groups: dict[str | None, list[PermitSnap]] = defaultdict(list)
@@ -713,6 +719,13 @@ async def load_live_snaps(db: AsyncSession, plants: list[str] | None, now: datet
     )
     for pid, n in crew.all():
         by_id[pid].crewCount = int(n or 0)
+
+    from app.models.ptw_format import PermitFormRecord  # noqa: PLC0415
+
+    paper = await db.execute(select(PermitFormRecord.permitId)
+                             .where(PermitFormRecord.permitId.in_(ids), PermitFormRecord.source == "PAPER_SCAN"))
+    for (pid,) in paper.all():
+        by_id[pid].onPaper = True
 
     plans = await db.execute(select(PermitGasTestPlan.permitId).where(PermitGasTestPlan.permitId.in_(ids)))
     for (pid,) in plans.all():

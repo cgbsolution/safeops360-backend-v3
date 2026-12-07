@@ -20,6 +20,8 @@ def evaluate(snap: Snapshot) -> list[ExceptionDraft]:
             areaId=p.areaId, permitId=p.id, ref=p.number, since=p.validTo,
             ownerUserId=p.issuerId or p.receiverId,
             title=f"{tl(p.type)} permit expired {fmt_dur(mins(p.validTo, snap.now))} ago and is not closed",
-            detail="Close it out (work completed or withdrawn) or raise a new permit before work continues.",
+            detail=("Run on paper: close it by scanning the closed paper on the permit page, or withdraw it."
+                    if p.onPaper else
+                    "Close it out (work completed or withdrawn) or raise a new permit before work continues."),
         ))
     return out

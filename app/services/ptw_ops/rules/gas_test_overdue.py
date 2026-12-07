@@ -16,7 +16,8 @@ MISSING_GRACE = timedelta(minutes=15)
 def evaluate(snap: Snapshot) -> list[ExceptionDraft]:
     out = []
     for p in snap.permits:
-        if p.status != "ACTIVE" or not p.gasRequired:
+        # A paper permit's gas tests are kept on the paper, so the tool cannot tell one is due.
+        if p.status != "ACTIVE" or not p.gasRequired or p.onPaper:
             continue
         if p.lastGasAt is None:
             started = p.activatedAt or p.validFrom

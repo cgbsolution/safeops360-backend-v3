@@ -1161,6 +1161,7 @@ async def initiate_at(
     plant_id: str | None,
     start_step_name: str | None,
     passed_step_comment: str,
+    create_task: bool = True,
 ) -> WorkflowInstance:
     """Open an instance that is ALREADY part-way through its definition.
 
@@ -1173,6 +1174,10 @@ async def initiate_at(
 
     Record status is the caller's job (paper states such as Work Completed are
     not a function of the step alone), so _sync_record_status is not called.
+
+    `create_task=False` positions the instance at `start_step_name` without an
+    open task: a paper permit is closed from the scanned paper
+    (complete_on_paper), not by anyone acting in the tool.
     """
     record_type = record_data.get("type")
     candidates = (await db.execute(
@@ -1218,12 +1223,46 @@ async def initiate_at(
         db.add(WorkflowHistory(instanceId=instance.id, stepId=s.id, stepName=s.name, action=action,
                                performedById=initiator_id, comments=passed_step_comment))
     await db.flush()
-    if target is not None:
+    if target is not None and create_task:
         await _create_task_for_step(
             db, instance=instance, step=target, record_data=record_data, record_number=record_number,
             record_title=record_title, module=module, record_id=record_id, initiator_id=initiator_id,
             plant_id=plant_id,
         )
+    return instance
+
+
+async def complete_on_paper(
+    db: AsyncSession, *, module: str, record_id: str, actor_id: str, comment: str,
+) -> WorkflowInstance | None:
+    """Finish a record's instance because its paper original is finished (a JSL paper
+    permit closed by scanning the closed paper): every step from the current one to the
+    end is written to history as done on paper by `actor_id`, open tasks are closed, and
+    the instance is COMPLETED. Record status is the caller's job. None when the record
+    has no instance; an instance that is already finished is left as it is."""
+    instance = (await db.execute(
+        select(WorkflowInstance)
+        .where(WorkflowInstance.module == module, WorkflowInstance.recordId == record_id)
+        .options(selectinload(WorkflowInstance.definition).selectinload(WorkflowDefinition.steps))
+    )).scalar_one_or_none()
+    if instance is None or instance.status != InstanceStatus.IN_PROGRESS.value:
+        return instance
+    await _close_pending_tasks(db, instance_id=instance.id)
+    steps = sorted(instance.definition.steps, key=lambda st: st.sequence)
+    current = next((st for st in steps if st.id == instance.currentStepId), None)
+    for st in steps:
+        if current is not None and st.sequence < current.sequence:
+            continue
+        if st.stepType == StepType.MAKER.value:
+            continue
+        action = Action.EXECUTED.value if st.stepType == StepType.ASSIGNEE_TASK.value else Action.APPROVED.value
+        db.add(WorkflowHistory(instanceId=instance.id, stepId=st.id, stepName=st.name, action=action,
+                               performedById=actor_id, comments=comment))
+    instance.status = InstanceStatus.COMPLETED.value
+    instance.currentStepId = None
+    instance.currentStepName = None
+    instance.completedAt = datetime.now(timezone.utc)
+    await db.flush()
     return instance
 
 

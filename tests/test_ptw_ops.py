@@ -251,6 +251,18 @@ def test_permit_expired_open_rule():
     assert len(out) == 1 and out[0].severity == "critical" and "expired 30 m ago" in out[0].title
 
 
+def test_paper_permit_rules():
+    # Digitised from paper: run on paper, so no gas chase and no approval wait in the tool;
+    # an expired one is closed by scanning the closed paper.
+    gas = permit(id="g", gasRequired=True, activatedAt=NOW - 2 * H, onPaper=True)
+    assert gas_test_overdue.evaluate(snap([gas])) == []
+    assert len(gas_test_overdue.evaluate(snap([permit(id="g2", gasRequired=True, activatedAt=NOW - 2 * H)]))) == 1
+    old = permit(id="w", status="SUBMITTED", workflowStepName="Issuer Approval", stepEnteredAt=NOW - 30 * H, onPaper=True)
+    assert approval_sla_breach.evaluate(snap([old])) == []
+    out = permit_expired_open.evaluate(snap([permit(id="e", status="EXPIRED", validTo=NOW - 30 * M, onPaper=True)]))
+    assert len(out) == 1 and "scanning the closed paper" in out[0].detail
+
+
 def test_simops_rule():
     s = snap([permit(id="a", type="LIFTING"), permit(id="b", type="WORK_AT_HEIGHT")])
     out = simops_conflict.evaluate(s)
