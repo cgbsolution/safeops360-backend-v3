@@ -78,6 +78,7 @@ from app.services.permissions import (
 )
 from app.services.rca import generate_rca_summary, normalise_rca_method
 from app.services.storage import (
+    storage_error_message,
     build_storage_path,
     create_signed_download_url,
     create_signed_upload_url,
@@ -1977,7 +1978,7 @@ async def upload_attachment(
         except Exception as e:  # noqa: BLE001
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"Storage upload init failed: {e}",
+                storage_error_message(e),
             ) from e
         att = IncidentAttachment(
             incidentId=incident_id,

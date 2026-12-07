@@ -342,7 +342,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "observation and the description is empty, write the description from the photo and their words.",
         {
             "type": {"type": "string", "enum": list(form_drafts.OBS_TYPES)},
-            "areaId": {"type": "string", "maxLength": 64, "description": "An areaId from the draft's areas list."},
+            "plantId": {"type": "string", "maxLength": 64,
+                        "description": "A plantId from the draft's plants list, when the observation is at another plant. "
+                                       "The area then moves to that plant's first area unless you also send one of its "
+                                       "areaIds; the result lists its areas."},
+            "areaId": {"type": "string", "maxLength": 64, "description": "An areaId from the draft's areas list (or of the new plant)."},
             "categoryCode": {"type": "string", "maxLength": 64},
             "subCategoryCode": {"type": "string", "maxLength": 64},
             "severity": {"type": "string", "enum": list(form_drafts.SEVERITIES)},
@@ -1302,7 +1306,26 @@ async def _update_observation_draft(db: AsyncSession, args: dict[str, Any], ctx:
     plant_id = merged.get("plantId")
     accessible = await get_accessible_plants_for(db, ctx.user_id, "OBSERVATION.CREATE")
     if plant_id and accessible is not None and plant_id not in accessible:
-        raise ToolError("You cannot raise observations at the form's plant")
+        raise ToolError("You cannot raise observations at that plant" if "plantId" in patch
+                        else "You cannot raise observations at the form's plant")
+    new_plant_areas: list[dict[str, Any]] | None = None
+    if "plantId" in patch and patch["plantId"] != draft.get("plantId"):
+        listed = {p.get("plantId"): p.get("name") for p in draft.get("plants") or []}
+        if not listed:
+            # An older form that can't switch the plant itself.
+            raise ToolError("This form can't change the plant from here: ask the user to pick it in the Plant field.")
+        if plant_id not in listed:
+            raise ToolError("plantId is not one of the form's plants; use one from the draft's plants list")
+        rows = (await db.execute(
+            select(Area.id, Area.name).where(Area.plantId == plant_id).order_by(Area.name, Area.id)
+        )).all()
+        new_plant_areas = [{"areaId": r.id, "name": r.name} for r in rows]
+        if not patch.get("areaId"):
+            # The form lands on the new plant's first area (same order as the form's list).
+            merged["areaId"] = new_plant_areas[0]["areaId"] if new_plant_areas else None
+        merged["plantName"] = listed[plant_id]
+        merged["areas"] = new_plant_areas
+        merged["areaName"] = next((a["name"] for a in new_plant_areas if a["areaId"] == merged.get("areaId")), None)
     if patch.get("areaId"):
         area = await db.get(Area, patch["areaId"])
         if area is None or area.plantId != plant_id:
@@ -1331,12 +1354,15 @@ async def _update_observation_draft(db: AsyncSession, args: dict[str, Any], ctx:
     ctx.form_draft = merged
     ctx.form_patches += 1
     await ctx.emit("form_patch", {"kind": "OBSERVATION", "patch": patch})
-    return {
+    out: dict[str, Any] = {
         "applied": sorted(patch),
         "severityMatrix": {"suggested": suggested, "rationale": _clip((matrix or {}).get("rationale"), 200)} if matrix else None,
-        "formNow": {k: merged.get(k) for k in ("type", "areaId", "categoryCode", "subCategoryCode", "severity")},
+        "formNow": {k: merged.get(k) for k in ("plantName", "areaId", "areaName", "type", "categoryCode", "subCategoryCode", "severity")},
         "note": "The user reviews the form and presses Submit; nothing has been saved.",
     }
+    if new_plant_areas is not None:
+        out["areasOfNewPlant"] = new_plant_areas[:80]
+    return out
 
 
 # ─── Any other form (described by the form itself) ──────────────────────

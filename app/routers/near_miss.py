@@ -66,6 +66,7 @@ from app.services.permissions import (
     get_module_scopes,
 )
 from app.services.storage import (
+    storage_error_message,
     create_signed_download_url,
     create_signed_upload_url,
     is_storage_configured,
@@ -970,7 +971,7 @@ async def upload_attachment(
         except Exception as e:  # noqa: BLE001
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"Storage upload init failed: {e}",
+                storage_error_message(e),
             ) from e
 
         att = NearMissAttachment(

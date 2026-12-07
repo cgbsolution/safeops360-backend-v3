@@ -32,6 +32,7 @@ from app.core.db import get_db
 from app.services import supplier_portal as portal
 from app.services import vendors as vendor_svc
 from app.services.storage import (
+    storage_error_message,
     create_signed_download_url,
     create_signed_upload_url,
     is_storage_configured,
@@ -144,7 +145,7 @@ async def upload_url(
     try:
         signed = create_signed_upload_url(path)
     except RuntimeError as e:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from e
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)) from e
     return {"storagePath": path, **signed}
 
 
@@ -198,4 +199,4 @@ async def evidence_url(
     try:
         return {"url": create_signed_download_url(match["storagePath"], 300)}
     except RuntimeError as e:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from e
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e, "open")) from e

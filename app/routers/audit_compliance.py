@@ -31,6 +31,7 @@ from app.services.permissions import (
     permission_scopes,
 )
 from app.services.storage import (
+    storage_error_message,
     create_signed_download_url,
     create_signed_upload_url,
     delete_storage_object,
@@ -468,7 +469,7 @@ async def upload_url(
     try:
         signed = create_signed_upload_url(path)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Storage upload init failed: {e}") from e
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)) from e
     return {"storagePath": path, "uploadUrl": signed["uploadUrl"], "token": signed["token"]}
 
 
@@ -485,7 +486,7 @@ async def view_url(
     try:
         url = create_signed_download_url(body.storagePath, expires_in_sec=7 * 86400)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Could not sign photo: {e}") from e
+        raise HTTPException(status.HTTP_404_NOT_FOUND, storage_error_message(e, "open")) from e
     return {"url": url}
 
 

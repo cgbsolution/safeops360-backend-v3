@@ -90,3 +90,24 @@ def refs_str(refs: list[str], *, limit: int = 5) -> str:
     extra = len(refs) - len(shown)
     tail = f" +{extra} more" if extra > 0 else ""
     return ", ".join(shown) + tail
+
+
+async def name_map(db: Any, table: str, ids: Any) -> dict[str, str]:
+    """`{id: name}` for just these ids of `Plant` or `Area`.
+
+    The rules used to load the WHOLE table (every plant, every area) on each
+    compute. The Sentinel scan runs compute() per plant x module, so those full
+    loads ran thousands of times a day and were a large share of the database
+    egress that exhausted the Supabase quota (Dec 2026). A rule only ever labels
+    the ids in its own rows, so it asks for exactly those."""
+    from sqlalchemy import bindparam, text
+
+    if table not in ("Plant", "Area"):
+        raise ValueError(table)
+    wanted = sorted({i for i in ids if i})
+    if not wanted:
+        return {}
+    stmt = text(f'SELECT id, name FROM "{table}" WHERE id IN :ids').bindparams(  # noqa: S608 — table is allow-listed above
+        bindparam("ids", expanding=True)
+    )
+    return dict((await db.execute(stmt, {"ids": wanted})).all())

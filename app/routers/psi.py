@@ -501,7 +501,7 @@ async def upload_file(did: str, payload: dict[str, Any], user: User = Depends(ge
         try:
             signed = storage.create_signed_upload_url(path)
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(503, f"Storage init failed: {e}") from e
+            raise HTTPException(503, storage.storage_error_message(e)) from e
         d.storagePath, d.fileName, d.fileSize, d.mimeType = path, file_name, size, mime
         await db.commit()
         return {"phase": "init", "uploadUrl": signed["uploadUrl"], "token": signed.get("token", ""), "storagePath": path}
@@ -529,7 +529,7 @@ async def download_file(did: str, inline: int = 0, user: User = Depends(get_curr
     try:
         url = storage.create_signed_download_url(d.storagePath, expires_in_sec=300, download=None if inline else d.fileName)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(503, f"Storage unavailable: {e}") from e
+        raise HTTPException(503, storage.storage_error_message(e, "open")) from e
     return {"url": url}
 
 

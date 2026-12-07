@@ -53,6 +53,7 @@ from app.services.permissions import (
     can,
 )
 from app.services.storage import (
+    storage_error_message,
     build_storage_path,
     create_signed_download_url,
     create_signed_upload_url,
@@ -753,12 +754,10 @@ async def upload_attachment(
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
-            # Bubble up a helpful error so the UI can show what's wrong
-            # (bucket missing, wrong key, RLS denial, etc.) instead of a
-            # generic "Init failed".
+            # A plain message for the user; the raw provider error is logged server-side.
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"Storage upload init failed: {e}",
+                storage_error_message(e),
             ) from e
 
         att = ObservationAttachment(

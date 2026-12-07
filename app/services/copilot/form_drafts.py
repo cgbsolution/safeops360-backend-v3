@@ -77,7 +77,10 @@ def normalise_client_form(raw: Any) -> tuple[str | None, dict[str, Any] | None]:
     kind = described
     if kind == "OBSERVATION":
         return kind, {
-            "plantId": _s(d.get("plantId"), 64), "areaId": _s(d.get("areaId"), 64), "areaName": _s(d.get("areaName"), 120),
+            "plantId": _s(d.get("plantId"), 64), "plantName": _s(d.get("plantName"), 120),
+            "plants": [{"plantId": _s(p.get("plantId"), 64), "name": _s(p.get("name"), 120)}
+                       for p in (d.get("plants") or [])[:50] if isinstance(p, dict)],
+            "areaId": _s(d.get("areaId"), 64), "areaName": _s(d.get("areaName"), 120),
             "type": _enum(d.get("type"), OBS_TYPES), "categoryCode": _s(d.get("categoryCode"), 64),
             "subCategoryCode": _s(d.get("subCategoryCode"), 64), "severity": _enum(d.get("severity"), SEVERITIES),
             "severityReason": _s(d.get("severityReason"), 500), "suggestedSeverity": _enum(d.get("suggestedSeverity"), SEVERITIES),
@@ -366,9 +369,11 @@ def parse_observation_patch(args: dict[str, Any]) -> tuple[dict[str, Any] | None
     if "type" in args:
         t = _enum(args["type"], OBS_TYPES)
         patch["type"] = t if t else errs.append(f"type must be one of {', '.join(OBS_TYPES)}")
-    for k in ("areaId", "categoryCode", "subCategoryCode"):
+    for k in ("plantId", "areaId", "categoryCode", "subCategoryCode"):
         if k in args:
             patch[k] = _s(args[k], 64)
+    if "plantId" in patch and not patch["plantId"]:
+        errs.append("plantId can't be cleared: send one from the draft's plants list")
     if "severity" in args:
         sv = _enum(args["severity"], SEVERITIES)
         patch["severity"] = sv if sv else errs.append(f"severity must be one of {', '.join(SEVERITIES)}")

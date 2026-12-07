@@ -47,6 +47,7 @@ from app.services import events
 from app.services.access_scope import build_query_scope
 from app.services.permissions import PermissionContext, can
 from app.services.storage import (
+    storage_error_message,
     create_signed_download_url,
     create_signed_upload_url,
     is_storage_configured,
@@ -1166,7 +1167,7 @@ async def upload_attachment(
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Storage upload init failed: {e}") from e
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)) from e
 
         att = CaptureAttachment(
             submissionId=sub.id,
@@ -1416,7 +1417,7 @@ async def chunked_upload_complete(
         try:
             upload_object(storage_path, data, session.mimeType)
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Storage upload failed: {e}") from e
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)) from e
 
         session.status = "COMPLETE"
         session.storagePath = storage_path

@@ -1019,7 +1019,7 @@ async def document_upload_url(body: UploadUrlIn, user: User = Depends(get_curren
     try:
         signed = st.create_signed_upload_url(path)
     except RuntimeError as e:
-        raise HTTPException(503, str(e)) from e
+        raise HTTPException(503, _storage().storage_error_message(e)) from e
     return {"storagePath": path, **signed}
 
 
@@ -1079,7 +1079,7 @@ async def download_document(did: str, user: User = Depends(get_current_user), db
     try:
         return {"url": _storage().create_signed_download_url(d.storagePath, 300)}
     except RuntimeError as e:
-        raise HTTPException(503, str(e)) from e
+        raise HTTPException(503, _storage().storage_error_message(e, "open")) from e
 
 
 @router.post("/documents/{did}/verify")

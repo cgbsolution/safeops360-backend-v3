@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import String, cast, func, select, text
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.incident import Incident, IncidentCapa
@@ -26,6 +26,7 @@ from app.services.insights.common import (
     age_days,
     confidence_for,
     keywords,
+    name_map,
     now_naive,
     refs_str,
 )
@@ -92,9 +93,7 @@ async def compute_incident(
     ).all():
         capa_counts[iid] = n
 
-    plant_names: dict[str, str] = dict(
-        (await db.execute(text('SELECT id, name FROM "Plant"'))).all()
-    )
+    plant_names = await name_map(db, "Plant", (r.plantId for r in rows))
 
     open_rows = [r for r in rows if (r.status or "") in _OPEN_STATUSES]
 

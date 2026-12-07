@@ -36,6 +36,7 @@ from app.schemas.attachment import DOCUMENT_CATEGORIES, AttachmentOut, EvidenceI
 from app.services.evidence_registry import EntitySpec, get_spec, supported_entities
 from app.services.permissions import PermissionContext, can
 from app.services.storage import (
+    storage_error_message,
     build_evidence_storage_path,
     create_signed_download_url,
     create_signed_upload_url,
@@ -143,7 +144,7 @@ async def upload(
         try:
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Storage init failed: {e}") from e
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)) from e
         att = Attachment(
             entityType=entity_type,
             entityId=entity_id,

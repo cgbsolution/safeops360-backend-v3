@@ -403,7 +403,10 @@ JOBS: dict[str, Job] = {j.id: j for j in [
     Job("ptw_shift_brief", "PTW Control Center — shift brief", 15 * 60, _job_ptw_shift_brief),
     Job("capa_overdue_scan", "CAPA overdue events (daily scan)", 1 * DAY, _job_capa_overdue_scan),
     Job("alert_digest", "Daily Brief 06:00 site-local email digest", 15 * 60, _job_alert_digest),
-    Job("sentinel_scan", "Executive Sentinel — insight→Alert materialise + critical push", 5 * 60, _job_sentinel_scan),
+    # 15 min, matching the insights engine's 15-min cache (insights/cache.py):
+    # at 5 min, two of every three runs read cached insights and only re-upserted
+    # the same Alert rows — pure database egress, no fresher cards.
+    Job("sentinel_scan", "Executive Sentinel — insight→Alert materialise + critical push", 15 * 60, _job_sentinel_scan),
     Job("culture_recalc", "Safety Culture maturity recompute + recognition", 1 * DAY, _job_culture_recalc),
     Job("culture_walk_reminders", "Culture — T-2d leadership walk reminders", 1 * DAY, _job_culture_walk_reminders),
     Job("culture_survey_launch", "Culture — perception survey window launch", 1 * DAY, _job_culture_survey_launch),

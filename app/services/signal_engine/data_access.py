@@ -237,6 +237,9 @@ class TablePopulation:
     oldest_row: datetime | None
 
 
+_LIVE_COLUMNS_KEY = "signal_engine.live_columns"
+
+
 async def live_columns(db: AsyncSession) -> dict[str, frozenset[str]]:
     """table → the columns the DATABASE actually has.
 
@@ -250,7 +253,16 @@ async def live_columns(db: AsyncSession) -> dict[str, frozenset[str]]:
 
     So every generated projection is intersected with this. The drift itself is
     not swallowed: it is a finding, reported by XDQ-021.
+
+    Read ONCE per session. `scan_population` calls this for every scannable
+    table, and the answer is the whole public schema (~8k rows, ~320 KB), so
+    re-reading it per table pulled ~100 MB from the database on every engine
+    run — a large part of the egress that exhausted the Supabase quota
+    (Dec 2026). The schema does not change mid-run.
     """
+    cached = db.info.get(_LIVE_COLUMNS_KEY)
+    if cached is not None:
+        return cached
     rows = (
         await db.execute(
             text(
@@ -262,7 +274,9 @@ async def live_columns(db: AsyncSession) -> dict[str, frozenset[str]]:
     out: dict[str, set[str]] = {}
     for t, c in rows:
         out.setdefault(t, set()).add(c)
-    return {t: frozenset(c) for t, c in out.items()}
+    live = {t: frozenset(c) for t, c in out.items()}
+    db.info[_LIVE_COLUMNS_KEY] = live
+    return live
 
 
 @dataclass(frozen=True)

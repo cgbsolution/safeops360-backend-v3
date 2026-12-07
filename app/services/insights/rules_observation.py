@@ -36,7 +36,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import String, cast, select, text
+from sqlalchemy import String, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.observation import Observation
@@ -47,6 +47,7 @@ from app.services.insights.common import (
     as_naive,
     confidence_for,
     keywords,
+    name_map,
     now_naive,
     refs_str,
 )
@@ -120,12 +121,8 @@ async def compute_observation(
     if not rows:
         return [], [], 0
 
-    plant_names: dict[str, str] = dict(
-        (await db.execute(text('SELECT id, name FROM "Plant"'))).all()
-    )
-    area_names: dict[str, str] = dict(
-        (await db.execute(text('SELECT id, name FROM "Area"'))).all()
-    )
+    plant_names = await name_map(db, "Plant", (r.plantId for r in rows))
+    area_names = await name_map(db, "Area", (r.areaId for r in rows))
 
     open_rows = [r for r in rows if (r.status or "") != "CLOSED"]
 

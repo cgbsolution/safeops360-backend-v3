@@ -20,12 +20,12 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.hira import HiraEntry, HiraEntryHazard, HiraHazard, HiraStudy
 from app.schemas.insights import Insight, Signal
-from app.services.insights.common import age_days, as_naive, confidence_for, now_naive, refs_str
+from app.services.insights.common import age_days, as_naive, confidence_for, name_map, now_naive, refs_str
 from app.services.insights.templates import fill
 
 _IN_FORCE = ("ACTIVE", "APPROVED")
@@ -65,9 +65,7 @@ async def compute_hira(
     if not rows:
         return [], [], 0
 
-    plant_names: dict[str, str] = dict(
-        (await db.execute(text('SELECT id, name FROM "Plant"'))).all()
-    )
+    plant_names = await name_map(db, "Plant", (r.plantId for r in rows))
     study_ids = [r.id for r in rows]
 
     # Studies holding a current entry still at CRITICAL residual risk.

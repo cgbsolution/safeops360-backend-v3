@@ -34,6 +34,7 @@ from app.schemas.erm_attachments import (
 )
 from app.services.permissions import PermissionContext, can
 from app.services.storage import (
+    storage_error_message,
     build_control_storage_path,
     build_risk_storage_path,
     create_signed_download_url,
@@ -131,7 +132,7 @@ async def upload_risk_attachment(
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE, f"Storage upload init failed: {e}"
+                status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)
             ) from e
         att = RiskAttachment(
             riskId=risk_id,
@@ -274,7 +275,7 @@ async def upload_control_attachment(
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE, f"Storage upload init failed: {e}"
+                status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)
             ) from e
         att = ControlAttachment(
             controlId=control_id,

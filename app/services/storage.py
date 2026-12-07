@@ -93,15 +93,22 @@ def build_evidence_storage_path(
 _log = logging.getLogger("safeops360.storage")
 
 
-def storage_error_message(e: BaseException) -> str:
+def storage_error_message(e: BaseException, action: str = "upload") -> str:
     """What a user is told when the storage service fails. The raw error (bucket,
-    path, the provider's response) is logged, never shown."""
-    _log.warning("storage call failed: %s", e)
+    path, the provider's response) is logged, never shown.
+
+    action: "upload" (the file was not saved) or "open" (a stored file can't be shown).
+    A face-blur refusal from the storage backstop keeps its own message."""
+    detail = getattr(e, "detail", None)
+    if isinstance(detail, str) and getattr(e, "status_code", 0) == 422:
+        return detail
+    _log.warning("storage call failed (%s): %s", action, e)
     raw = str(e).lower()
-    if "quota" in raw or "402" in raw or "payment required" in raw:
-        return ("Photo storage is unavailable: the storage plan's limit has been reached, so the photo was "
-                "not saved. Tell your administrator.")
-    return "Photo storage could not be reached, so the photo was not saved. Try again in a minute."
+    outcome = "the file was not saved" if action == "upload" else "the file can't be opened right now"
+    if "quota" in raw or "402" in raw or "payment required" in raw or "restricted" in raw:
+        return (f"File storage is unavailable: the storage plan's usage limit has been reached, so {outcome}. "
+                "Tell your administrator.")
+    return f"File storage could not be reached, so {outcome}. Try again in a minute."
 
 
 def create_signed_upload_url(storage_path: str) -> dict[str, str]:

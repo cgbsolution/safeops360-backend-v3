@@ -46,6 +46,7 @@ from app.services.access_scope import QueryScope, build_query_scope
 from app.services.permissions import PermissionContext, can
 from app.services.plant_directory import resolve_plant_names
 from app.services.storage import (
+    storage_error_message,
     build_evidence_storage_path, create_signed_download_url, create_signed_upload_url, is_storage_configured,
 )
 from app.services.user_directory import resolve_user_directory
@@ -911,7 +912,7 @@ async def photo_upload_url(body: PhotoInitIn, user: User = Depends(get_current_u
     try:
         signed = create_signed_upload_url(path)
     except Exception as ex:  # noqa: BLE001
-        raise HTTPException(503, f"Storage init failed: {ex}") from ex
+        raise HTTPException(503, storage_error_message(ex)) from ex
     return {"storagePath": path, "uploadUrl": signed["uploadUrl"], "token": signed.get("token", "")}
 
 
@@ -930,7 +931,7 @@ async def photo_view_url(body: PhotoViewIn, user: User = Depends(get_current_use
     try:
         url = create_signed_download_url(path, expires_in_sec=300)
     except Exception as ex:  # noqa: BLE001
-        raise HTTPException(503, f"Could not sign the photo URL: {ex}") from ex
+        raise HTTPException(503, storage_error_message(ex, "open")) from ex
     return {"url": url}
 
 

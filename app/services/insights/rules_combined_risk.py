@@ -23,13 +23,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.eai import EaiEntry, EaiEntryRecommendedControl, EaiStudy
 from app.models.hira import HiraCapa, HiraEntry, HiraEntryRecommendedControl, HiraStudy
 from app.schemas.insights import Insight, Signal
-from app.services.insights.common import confidence_for, refs_str
+from app.services.insights.common import confidence_for, name_map, refs_str
 from app.services.insights.templates import fill
 
 _REDUCED_RESIDUAL = {"HIGH", "MODERATE", "MEDIUM"}
@@ -217,9 +217,7 @@ async def _area_cluster_insight(db: AsyncSession, rows: list[_Row]) -> Insight |
     if not cross:
         return None
     area_id, members = max(cross, key=lambda am: len(am[1]))
-    area_names: dict[str, str] = dict(
-        (await db.execute(text('SELECT id, name FROM "Area"'))).all()
-    )
+    area_names = await name_map(db, "Area", [area_id])
     area_label = area_names.get(area_id, "one area")
     refs = [m.ref for m in members]
     return Insight(

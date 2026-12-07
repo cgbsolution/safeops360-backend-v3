@@ -50,6 +50,7 @@ from app.models.training import TrainingCertificate
 from app.models.user import Role, User, UserRole
 from app.services.access_scope import build_query_scope
 from app.services.storage import (
+    storage_error_message,
     build_moc_storage_path,
     create_signed_download_url,
     create_signed_upload_url,
@@ -1310,7 +1311,7 @@ async def upload_moc_attachment(
             signed = create_signed_upload_url(storage_path)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE, f"Storage upload init failed: {e}"
+                status.HTTP_503_SERVICE_UNAVAILABLE, storage_error_message(e)
             ) from e
         att = MocAttachment(
             changeRequestId=cr_id,
