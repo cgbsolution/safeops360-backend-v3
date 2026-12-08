@@ -578,6 +578,11 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         warnings.append("Pick the Receiver, Issuer and Area In-charge as users before creating the permit.")
 
     closure_items = {k: ("DONE" if v else None) for k, v in front["closureItems"].items()}
+    # A closure signed or dated shows as stage CLOSED, which the page refuses (live, from the
+    # boxes as corrected); ticks without one are only a prompt to look at the paper.
+    if not jsl_cwp.closure_on_paper(signatures) and any(closure_items.values()):
+        warnings.append("Closure ticks were read on the paper, but no closure signature or date. Check the paper: "
+                        "a permit that is already closed on paper cannot be raised.")
     flagged = sum(1 for f in fields.values() if f["status"] in ("low", "unreadable", "unresolved"))
     flagged += sum(1 for c, v in front["conf"].get("checks", {}).items() if record["safetyChecks"][c]["answer"] and v < LOW)
     block_conf = {k: v for k, v in (back.get("blockConf") or {}).items() if k in back_side}
@@ -596,8 +601,8 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         "signatures": signatures,
         "closure": {"items": closure_items},
         "handover": front.get("handover") or [],
-        "stage": jsl_cwp.paper_stage(signatures)[0],
-        "stageLabel": jsl_cwp.STAGE_LABEL[jsl_cwp.paper_stage(signatures)[0]],
+        "stage": (stage := jsl_cwp.paper_stage(signatures)[0]),
+        "stageLabel": jsl_cwp.STAGE_LABEL[stage],
         "unreadable": sorted(unread),
         "flagged": flagged,
         "warnings": warnings,

@@ -10,7 +10,8 @@ Two ways in, one permit out:
                     person, becomes the same permit. A paper permit is run on
                     paper, so it skips the approval steps in the tool (decided
                     with the client 2026-12-07): it starts Active (issued on
-                    paper), or Closed when the closure is fully signed.
+                    paper). A paper whose closure is already signed or dated is
+                    refused (client, 2026-12-08): a finished job is not raised.
                     Paper signatures are recorded as such, never as digital ones.
   close_from_paper() the closed paper is scanned again (closure_scan_review) and,
                     once every signature and closure tick is on it, the permit
@@ -475,6 +476,10 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "Receiver, Issuer and Area In-charge must be three different people.")
     sigs_in = body.get("signatures") if isinstance(body.get("signatures"), dict) else {}
+    closed = jsl_cwp.closed_paper_issue(sigs_in)
+    if closed is not None:  # finished on paper: never raised as a new permit (client, 2026-12-08)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"message": closed.message,
+                                                                   "issues": [closed.as_dict()]})
     stage, stage_notes = jsl_cwp.paper_stage(sigs_in)
     issues = jsl_cwp.check_record(rec, valid_from=vf, valid_to=vt, location=body.get("location"),
                                   work_description=body.get("workDescription"),
@@ -553,7 +558,7 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     # ── position the workflow and the permit where the paper is ──
     by = names.get(user.id) or "a user"
     comment = f"Signed on paper; digitised from the scanned permit by {by}."
-    if stage != "CLOSED" and not all((sigs_in.get(k) or {}).get("signed") for k in ("receiver", "issuer", "areaIncharge")):
+    if not all((sigs_in.get(k) or {}).get("signed") for k in ("receiver", "issuer", "areaIncharge")):
         comment = (f"Recorded as issued on paper (not every declaration signature was on the scan); digitised by {by}. "
                    "The signatures are checked again when it is closed from the paper.")
     record_data = {"type": jsl_cwp.WORKFLOW_RECORD_TYPE, "baseType": permit.type.value, "plantId": permit.plantId,
@@ -563,8 +568,7 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
                   record_title=permit.scopeOfWork[:120], record_data=record_data, initiator_id=user.id,
                   plant_id=permit.plantId)
     # No open task: an Active paper permit is closed by scanning the closed paper, not in the tool.
-    start = None if stage == "CLOSED" else CLOSE_STEP
-    await workflow_engine.initiate_at(db, **common, start_step_name=start, passed_step_comment=comment,
+    await workflow_engine.initiate_at(db, **common, start_step_name=CLOSE_STEP, passed_step_comment=comment,
                                       create_task=False)
     await _apply_paper_state(db, permit, stage, signatures, closure_items, comment, user.id,
                              issuer_id=issuer_id, aic_id=aic_id, receiver_id=receiver_id)

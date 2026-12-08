@@ -698,8 +698,7 @@ def validity_issue(valid_to: datetime | None, now: datetime, *, stage: str = "DI
         return None
     if stage == "ACTIVE" and left_min <= 0:
         return Issue("workDescription", f"This permit's validity ended on {when}. It is recorded as issued on paper "
-                                        "and shows as expired until it is closed from the paper. If the work is "
-                                        "finished, scan the paper with its closure signatures instead.", "warning")
+                                        "and shows as expired until it is closed from the paper.", "warning")
     return None
 
 
@@ -780,15 +779,44 @@ def extension_blocker(*, original_valid_to: datetime, current_valid_to: datetime
 
 
 # ── paper permits: where a scanned permit starts ──────────────────────────
+def closure_on_paper(sig: dict[str, Any]) -> list[str]:
+    """The closure boxes signed or dated on the paper, as "Permit Issuer (2026-12-08 12:50)".
+
+    Any one means the work is finished and the permit is closed, or being closed, on paper.
+    Such a paper is refused as a new permit (client, 2026-12-08): a paper permit is digitised
+    while the work is open and closed later by scanning the closed paper (close_from_paper)."""
+    found: list[str] = []
+    for key, label in CLOSURE_SIGNATURE_KEYS:
+        s = sig.get(key) if isinstance(sig, dict) else None
+        if not isinstance(s, dict):
+            continue
+        at = str(s.get("at") or "").strip()
+        if s.get("signed") or at:
+            found.append(label.removeprefix("Closure: ") + (f" ({at.replace('T', ' ')[:16]})" if at else ""))
+    return found
+
+
+def closed_paper_issue(sig: dict[str, Any]) -> Issue | None:
+    """Blocking issue for a paper whose closure is already signed or dated, else None."""
+    found = closure_on_paper(sig)
+    if not found:
+        return None
+    return Issue("declaration",
+                 "This paper permit is already closed: the closure is signed or dated on the paper ("
+                 + ", ".join(found) + "). A permit that is closed on paper cannot be raised in the system. "
+                 "Digitise a paper permit while the work is still open, then close it by scanning the closed "
+                 "paper on its permit page. If these closure boxes were read wrongly, untick them and clear "
+                 "their date and time.", blocking=True)
+
+
 def paper_stage(sig: dict[str, Any]) -> tuple[str, list[str]]:
     """Signatures on the paper → how the digital permit starts.
 
-    A paper permit is run on paper: issued, worked and closed by the signatures on
-    it, so it never goes through the approval steps in the tool (decided with the
-    client 2026-12-07; until then the digital permit mirrored each signature and the
-    missing ones were given in the tool). It starts CLOSED when the closure is fully
-    signed, else ACTIVE (issued on paper), and is closed later by scanning the
-    closed paper (service.close_from_paper)."""
+    A paper permit is run on paper: issued, worked and closed by the signatures on it, so it
+    never goes through the approval steps in the tool (decided with the client 2026-12-07).
+    It starts ACTIVE (issued on paper) and is closed later by scanning the closed paper
+    (service.close_from_paper). CLOSED means the closure is already signed or dated on the
+    paper: such a paper cannot be raised at all (closed_paper_issue; client, 2026-12-08)."""
     def signed(k: str) -> bool:
         return bool((sig.get(k) or {}).get("signed"))
 
@@ -796,20 +824,18 @@ def paper_stage(sig: dict[str, Any]) -> tuple[str, list[str]]:
     if not (signed("receiver") and signed("issuer") and signed("areaIncharge")):
         notes.append("Not every declaration signature (receiver, issuer, area in-charge) is ticked. The permit is "
                      "recorded as issued on paper; the signatures are checked again when it is closed from the paper.")
-    closure = [signed("closureReceiver"), signed("closureIssuer"), signed("closureAreaIncharge")]
-    if all(closure):
+    if closure_on_paper(sig):
         return "CLOSED", notes
-    if any(closure):
-        notes.append("The closure is only partly signed, so the permit stays open until the closed paper is scanned.")
     return "ACTIVE", notes
 
 
 STAGE_LABEL = {
-    # Paper permits start ACTIVE or CLOSED; the others are kept for records digitised before 2026-12-07.
+    # Paper permits start ACTIVE; CLOSED (closure already signed on the paper) is refused. The
+    # others are kept for records digitised before 2026-12-07.
     "ISSUER": "Waiting for the Issuer to approve in the tool",
     "AREA_INCHARGE": "Waiting for the Area In-charge to approve in the tool",
     "ACTIVE": "Active (issued on paper): closed by scanning the closed paper permit",
     "WORK_COMPLETED": "Work completed (closure signed by the receiver on paper)",
     "HANDBACK": "Handed back (closure signed by receiver and issuer on paper)",
-    "CLOSED": "Closed on paper",
+    "CLOSED": "Already closed on paper: cannot be raised as a new permit",
 }

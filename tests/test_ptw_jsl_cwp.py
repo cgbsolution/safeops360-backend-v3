@@ -279,16 +279,18 @@ def _sig(*keys):
 
 
 # A paper permit is run on paper (client, 2026-12-07): no approval steps in the tool. It
-# starts Active (issued on paper) until the closure is fully signed, then Closed.
+# starts Active (issued on paper). Any closure signature or date on the paper means the job
+# is finished there: CLOSED, which is refused as a new permit (client, 2026-12-08).
 @pytest.mark.parametrize("signed,stage", [
     ((), "ACTIVE"),
     (("receiver",), "ACTIVE"),
     (("receiver", "issuer"), "ACTIVE"),
     (("receiver", "issuer", "areaIncharge"), "ACTIVE"),
-    (("receiver", "issuer", "areaIncharge", "closureReceiver"), "ACTIVE"),
-    (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer"), "ACTIVE"),
+    (("receiver", "issuer", "areaIncharge", "closureReceiver"), "CLOSED"),
+    (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer"), "CLOSED"),
     (("receiver", "issuer", "areaIncharge", "closureReceiver", "closureIssuer", "closureAreaIncharge"), "CLOSED"),
-    (("receiver", "issuer", "areaIncharge", "closureIssuer"), "ACTIVE"),
+    (("receiver", "issuer", "areaIncharge", "closureIssuer"), "CLOSED"),
+    (("receiver", "issuer", "areaIncharge", "lotoConfirm", "checklistGasTester"), "ACTIVE"),
 ])
 def test_paper_stage(signed, stage):
     got, _notes = jsl_cwp.paper_stage(_sig(*signed))
@@ -301,9 +303,38 @@ def test_paper_stage_notes_odd_signatures():
     assert any("Not every declaration signature" in n for n in notes)
     stage, notes = jsl_cwp.paper_stage(_sig("closureReceiver", "closureIssuer", "closureAreaIncharge"))
     assert stage == "CLOSED" and any("Not every declaration signature" in n for n in notes)
-    _, notes = jsl_cwp.paper_stage(_sig("receiver", "issuer", "areaIncharge", "closureReceiver"))
-    assert any("only partly signed" in n for n in notes)
     assert jsl_cwp.paper_stage(_sig("receiver", "issuer", "areaIncharge"))[1] == []
+
+
+def test_closed_paper_is_refused():
+    # The client's permit 0465: closure signed and dated 12:45-12:55 on the paper.
+    sig = {**_sig("receiver", "issuer", "areaIncharge"),
+           "closureReceiver": {"signed": True, "at": "2026-12-08T12:45"},
+           "closureIssuer": {"signed": True, "at": "2026-12-08T12:50"},
+           "closureAreaIncharge": {"signed": True, "at": "2026-12-08T12:55"}}
+    issue = jsl_cwp.closed_paper_issue(sig)
+    assert issue is not None and issue.blocking and issue.severity == "error"
+    assert "already closed" in issue.message and "Permit Issuer (2026-12-08 12:50)" in issue.message
+    assert issue.as_dict()["blocking"] is True
+
+
+def test_closure_date_alone_counts_as_closed():
+    # A date and time written in a closure box is the closure even if the tick was missed.
+    sig = {**_sig("receiver", "issuer", "areaIncharge"), "closureAreaIncharge": {"signed": False, "at": "2026-12-08T13:05"}}
+    assert jsl_cwp.closure_on_paper(sig) == ["Area In-charge (2026-12-08 13:05)"]
+    assert jsl_cwp.paper_stage(sig)[0] == "CLOSED"
+
+
+@pytest.mark.parametrize("sig", [
+    {},
+    _sig("receiver", "issuer", "areaIncharge", "lotoConfirm"),
+    {"closureReceiver": {"signed": False, "at": None, "writtenName": "Mohan Lal"}},  # a name alone is not a closure
+    {"closureReceiver": {"signed": False, "at": "  "}},
+    {"closureReceiver": None, "closureIssuer": "yes"},  # junk from a client is ignored, not a crash
+])
+def test_open_paper_is_not_closed(sig):
+    assert jsl_cwp.closed_paper_issue(sig) is None
+    assert jsl_cwp.paper_stage(sig)[0] == "ACTIVE"
 
 
 # ── scan normalisers ───────────────────────────────────────────────────────
@@ -855,3 +886,44 @@ def test_closure_review_merges_the_permit_and_checks_the_paper_number():
     assert out["signatures"]["receiver"]["fromPermit"] and out["signatures"]["closureAreaIncharge"]["at"] == "2026-12-04T17:55"
     out = svc.closure_review(SimpleNamespace(), row, {**review, "paperSerialNo": "0462"})
     assert any("no. 0462" in w for w in out["warnings"])
+
+
+async def test_import_refuses_a_paper_closed_on_paper(monkeypatch):
+    """The client scanned permit 0465 with its closure signed and it was raised as a Closed
+    permit (PTW-NW-02249, 2026-12-08). A paper closed on paper is refused before anything is written."""
+    from fastapi import HTTPException
+
+    from app.services.ptw_formats import service as fmt
+
+    async def plant_format(db, plant_id):
+        return jsl_cwp.FORMAT_CODE
+
+    async def readiness(db):
+        return {"ready": True}
+
+    monkeypatch.setattr(fmt, "plant_format", plant_format)
+    monkeypatch.setattr(fmt, "readiness", readiness)
+
+    class NoWrites:  # any database use after the refusal would fail the test
+        def __getattr__(self, name):
+            raise AssertionError(f"db.{name} used for a closed paper")
+
+    body = {"plantId": "plant-nw", "record": _record(["WORK_AT_HEIGHT"]),
+            "validFrom": "2026-12-08T12:00", "validTo": "2026-12-08T15:00",
+            "receiverId": "u-r", "issuerId": "u-i", "areaInchargeId": "u-a", "paperSerialNo": "0465",
+            "location": "EOT Crane No. 4 bay", "workDescription": "Replace LT brake liners on EOT crane 4",
+            "signatures": {**_sig("receiver", "issuer", "areaIncharge"),
+                           "closureReceiver": {"signed": True, "at": "2026-12-08T14:40"},
+                           "closureIssuer": {"signed": True, "at": "2026-12-08T14:50"},
+                           "closureAreaIncharge": {"signed": True, "at": "2026-12-08T14:55"}}}
+    with pytest.raises(HTTPException) as e:
+        await fmt.import_paper(NoWrites(), None, body)
+    assert e.value.status_code == 422
+    assert "already closed" in e.value.detail["message"]
+    assert e.value.detail["issues"][0]["blocking"] is True
+
+    # Only the receiver's closure box signed: the job is finished on paper all the same.
+    body["signatures"] = {**_sig("receiver", "issuer", "areaIncharge"), "closureReceiver": {"signed": True}}
+    with pytest.raises(HTTPException) as e:
+        await fmt.import_paper(NoWrites(), None, body)
+    assert e.value.status_code == 422 and "Permit Receiver" in e.value.detail["message"]
