@@ -4,8 +4,9 @@ A format is code + data: the definition (sections, checks, wording) lives in a
 module per format, records live in PermitFormRecord. A plant without a format
 keeps the standard wizard and the hazard-annexure checklists untouched.
 
-Which plant uses which format: FORMAT_BY_PLANT_CODE, overridable with the env
-var PTW_FORMAT_BY_PLANT ("JSL-HSR=JSL_CWP,OTHER=JSL_CWP"; "-" turns it off).
+Which plant uses which format: FORMAT_BY_PLANT_CODE ("*" = every plant not listed), overridable
+with the env var PTW_FORMAT_BY_PLANT ("JSL-HSR=JSL_CWP,*=JSL_CWP"; "-" turns it off).
+The Common Work Permit is the permit form at every plant: filled in the tool or scanned from paper.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import os
 from app.services.ptw_formats import jsl_cwp
 
 FORMATS = {jsl_cwp.FORMAT_CODE: jsl_cwp}
-FORMAT_BY_PLANT_CODE: dict[str, str] = {"JSL-HSR": jsl_cwp.FORMAT_CODE}
+FORMAT_BY_PLANT_CODE: dict[str, str] = {"*": jsl_cwp.FORMAT_CODE}
 
 
 def _plant_map() -> dict[str, str]:
@@ -35,7 +36,8 @@ def _plant_map() -> dict[str, str]:
 def format_for_plant_code(plant_code: str | None) -> str | None:
     if not plant_code:
         return None
-    return _plant_map().get(plant_code)
+    m = _plant_map()
+    return m.get(plant_code) or m.get("*")
 
 
 def get_format(code: str | None):

@@ -919,7 +919,7 @@ async def suggest_plant(db: AsyncSession, plant_text: str | None, current_plant_
         module = get_format(fcode)
         names = [name]
         if module is not None:
-            names.append((module.definition().get("header") or {}).get("organisation") or "")
+            names.append((module.definition(code, name).get("header") or {}).get("organisation") or "")
         s = plant_score(plant_text, names)
         if pid == current_plant_id:
             current = s

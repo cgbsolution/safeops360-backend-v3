@@ -66,7 +66,7 @@ async def format_for_plant(
     module = get_format(code)
     if module is None:
         return {"format": None}
-    return {"format": code, "definition": module.definition(), "readiness": await fmt.readiness(db)}
+    return {"format": code, "definition": await fmt.plant_definition(db, plantId), "readiness": await fmt.readiness(db)}
 
 
 @router.get("/formats/plants")
@@ -121,7 +121,8 @@ async def check_jsl_permit(
     rec = jsl_cwp.clean_record(body.record)
     valid_to = fmt.parse_dt(body.validTo)
     issues = jsl_cwp.check_record(rec, valid_from=fmt.parse_dt(body.validFrom), valid_to=valid_to,
-                                  location=body.location, work_description=body.workDescription)
+                                  location=body.location, work_description=body.workDescription,
+                                  require_unit=await fmt.unit_required(db, body.plantId) if body.plantId else True)
     if body.stage:
         vi = jsl_cwp.validity_issue(valid_to, datetime.now(timezone.utc), stage=body.stage.upper())
         if vi:
@@ -228,7 +229,7 @@ async def get_permit_form(
         return {"format": None}
     module = get_format(row.formatCode)
     view = await fmt.record_view(db, permit, row)
-    return {**view, "definition": module.definition() if module else None}
+    return {**view, "definition": await fmt.plant_definition(db, permit.plantId) if module else None}
 
 
 # ── close a paper permit from the closed paper ─────────────────────────────

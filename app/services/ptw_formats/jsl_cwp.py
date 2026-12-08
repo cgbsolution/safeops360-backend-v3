@@ -50,6 +50,9 @@ HEADER = {
     "copies": "Copies: Original – Book Copy, Duplicate – Field Copy",
 }
 UNITS = ["HRD", "CRD"]
+# The plant this paper form was made for. Its units (HRD / CRD), letterhead and emergency numbers
+# apply there only; every other plant gets the same form under its own name, with no unit to tick.
+HOME_PLANT_CODES = frozenset({"JSL-HSR"})
 SHIFTS = ["A", "B", "C"]
 
 # ── TYPE OF WORK ───────────────────────────────────────────────────────────
@@ -273,8 +276,23 @@ BACK_ANSWERS = ("DONE", "NA")
 CHECKLIST_VERIFIERS = ["Permit Receiver (Executor)", "Permit Issuer", "Area In-charge", "Gas Tester (if required)"]
 
 
-def definition() -> dict[str, Any]:
-    """The whole form as JSON, for the web form, the scan review and print."""
+def home_plant(plant_code: str | None) -> bool:
+    """True at Jindal Hisar (or when no plant is given): HRD / CRD units and its letterhead apply."""
+    return plant_code is None or plant_code in HOME_PLANT_CODES
+
+
+def definition(plant_code: str | None = None, plant_name: str | None = None) -> dict[str, Any]:
+    """The whole form as JSON, for the web form, the scan review and print. At a plant other than
+    Jindal Hisar the header carries that plant's name and there are no units or HRD / CRD numbers."""
+    d = _definition()
+    if not home_plant(plant_code):
+        d["header"] = {**HEADER, "organisation": plant_name or HEADER["organisation"], "plantLine": ""}
+        d["units"] = []
+        d["emergencyContacts"] = []
+    return d
+
+
+def _definition() -> dict[str, Any]:
     return {
         "code": FORMAT_CODE, "version": VERSION, "header": HEADER, "units": UNITS, "shifts": SHIFTS,
         "maxHours": MAX_HOURS, "extensionMaxHours": EXTENSION_MAX_HOURS, "maxPersons": MAX_PERSONS,
@@ -538,8 +556,10 @@ def _parse_local(s: Any) -> datetime | None:
 
 
 def check_record(rec: dict[str, Any], *, valid_from: Any = None, valid_to: Any = None,
-                 location: str | None = None, work_description: str | None = None) -> list[Issue]:
-    """Every rule the paper states or implies. `rec` must be clean_record() output."""
+                 location: str | None = None, work_description: str | None = None,
+                 require_unit: bool = True) -> list[Issue]:
+    """Every rule the paper states or implies. `rec` must be clean_record() output.
+    `require_unit` is False away from Jindal Hisar (no HRD / CRD there)."""
     out: list[Issue] = []
     wt = rec.get("workTypes") or []
     if not wt:
@@ -555,7 +575,7 @@ def check_record(rec: dict[str, Any], *, valid_from: Any = None, valid_to: Any =
         out.append(Issue("workDescription", "The 'To' time must be after the 'From' time."))
     elif (b - a).total_seconds() / 3600 > MAX_HOURS + 1e-6:
         out.append(Issue("workDescription", f"A permit runs for at most {MAX_HOURS} hrs."))
-    if not rec.get("unit"):
+    if require_unit and not rec.get("unit"):
         out.append(Issue("workDescription", "Tick the unit (HRD or CRD)."))
     if not rec.get("shift"):
         out.append(Issue("workDescription", "Tick the shift (A, B or C)."))

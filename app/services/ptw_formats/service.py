@@ -110,6 +110,25 @@ async def plant_format(db: AsyncSession, plant_id: str) -> str | None:
     return format_for_plant_code(plant.code if plant else None)
 
 
+async def plant_code_name(db: AsyncSession, plant_id: str | None) -> tuple[str | None, str | None]:
+    from app.models.plant import Plant  # noqa: PLC0415
+
+    plant = await db.get(Plant, plant_id) if plant_id else None
+    return (plant.code, plant.name) if plant else (None, None)
+
+
+async def plant_definition(db: AsyncSession, plant_id: str | None) -> dict[str, Any]:
+    """The form as that plant shows it (its own name; HRD / CRD units only at Jindal Hisar)."""
+    code, name = await plant_code_name(db, plant_id)
+    return jsl_cwp.definition(code, name)
+
+
+async def unit_required(db: AsyncSession, plant_id: str | None) -> bool:
+    """HRD / CRD is ticked only at Jindal Hisar."""
+    code, _ = await plant_code_name(db, plant_id)
+    return jsl_cwp.home_plant(code)
+
+
 async def readiness(db: AsyncSession) -> dict[str, Any]:
     t = await table_ready(db)
     w = await workflow_ready(db) if t else False
@@ -326,7 +345,8 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
     vf, vt = parse_dt(body.get("validFrom")), parse_dt(body.get("validTo"))
     rebase_gas_dates(rec["gasLog"], vf)
     issues = jsl_cwp.check_record(rec, valid_from=vf, valid_to=vt, location=body.get("location"),
-                                  work_description=body.get("workDescription"))
+                                  work_description=body.get("workDescription"),
+                                  require_unit=await unit_required(db, plant_id))
     vi = jsl_cwp.validity_issue(vt, datetime.now(timezone.utc), stage="DIGITAL")
     if vi:
         issues.insert(0, vi)
@@ -457,7 +477,8 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     sigs_in = body.get("signatures") if isinstance(body.get("signatures"), dict) else {}
     stage, stage_notes = jsl_cwp.paper_stage(sigs_in)
     issues = jsl_cwp.check_record(rec, valid_from=vf, valid_to=vt, location=body.get("location"),
-                                  work_description=body.get("workDescription"))
+                                  work_description=body.get("workDescription"),
+                                  require_unit=await unit_required(db, plant_id))
     vi = jsl_cwp.validity_issue(vt, datetime.now(timezone.utc), stage=stage)
     if vi and vi.severity == "error":
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -828,7 +849,8 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
             prev_end = _db(e.newValidTo)
     clean = jsl_cwp.clean_record(data)
     issues = jsl_cwp.check_record(clean, valid_from=_db(permit.validFrom), valid_to=parse_dt(data.get("originalValidTo")) or _db(permit.validTo),
-                                  location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork)
+                                  location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork,
+                                  require_unit=await unit_required(db, getattr(permit, "plantId", None)))
     return {
         "format": rec_row.formatCode, "version": rec_row.formatVersion, "source": rec_row.source,
         "paperSerialNo": rec_row.paperSerialNo, "unit": rec_row.unit,
@@ -895,7 +917,8 @@ async def format_certification_blocker(db: AsyncSession, permit: Permit) -> str 
     clean = jsl_cwp.clean_record(data)
     issues = jsl_cwp.errors(jsl_cwp.check_record(
         clean, valid_from=_db(permit.validFrom), valid_to=parse_dt(data.get("originalValidTo")) or _db(permit.validTo),
-        location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork))
+        location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork,
+        require_unit=await unit_required(db, getattr(permit, "plantId", None))))
     if not issues:
         return None
     return "The JSL work permit is not complete:\n• " + "\n• ".join(i.message for i in issues[:8])

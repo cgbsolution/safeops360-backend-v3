@@ -50,12 +50,43 @@ def _msgs(issues) -> list[str]:
 
 
 # ── registry & definition ──────────────────────────────────────────────────
-def test_registry_maps_jsl_hisar_only(monkeypatch):
+def test_registry_gives_every_plant_the_common_work_permit(monkeypatch):
     monkeypatch.delenv("PTW_FORMAT_BY_PLANT", raising=False)
     assert format_for_plant_code("JSL-HSR") == "JSL_CWP"
-    assert format_for_plant_code("PIL-BLR") is None
+    assert format_for_plant_code("NW") == "JSL_CWP"
+    assert format_for_plant_code(None) is None
     assert get_format("JSL_CWP") is jsl_cwp
     assert get_format(None) is None
+
+
+def test_registry_env_override(monkeypatch):
+    monkeypatch.setenv("PTW_FORMAT_BY_PLANT", "JSL-HSR=JSL_CWP")
+    assert format_for_plant_code("JSL-HSR") == "JSL_CWP"
+    assert format_for_plant_code("NW") is None
+    monkeypatch.setenv("PTW_FORMAT_BY_PLANT", "-")
+    assert format_for_plant_code("JSL-HSR") is None
+
+
+def test_definition_away_from_jindal_hisar_has_the_plants_name_and_no_units():
+    home = jsl_cwp.definition("JSL-HSR", "J - Stainless Steel Works")
+    assert home["units"] == ["HRD", "CRD"] and home["header"]["organisation"] == "Jindal Stainless Limited, Hisar"
+    assert home["emergencyContacts"]
+    nw = jsl_cwp.definition("NW", "Meridian North Works")
+    assert nw["units"] == [] and nw["emergencyContacts"] == []
+    assert nw["header"]["organisation"] == "Meridian North Works" and nw["header"]["plantLine"] == ""
+    assert nw["header"]["title"] == home["header"]["title"]
+    assert nw["safetyChecks"] == home["safetyChecks"] and nw["blocks"] == home["blocks"]
+    assert jsl_cwp.definition() == home  # no plant: the form as printed
+
+
+def test_unit_is_only_asked_for_at_jindal_hisar():
+    rec = _record(["COLD_WORK"])
+    rec["unit"] = None
+    assert any("Tick the unit" in m for m in _msgs(_check(rec)))
+    issues = jsl_cwp.check_record(rec, valid_from=T0, valid_to=T0 + timedelta(hours=4),
+                                  location="Bay 2", work_description="Replace the idlers on conveyor 2",
+                                  require_unit=False)
+    assert not any("Tick the unit" in i.message for i in issues)
 
 
 def test_definition_is_json_and_complete():
