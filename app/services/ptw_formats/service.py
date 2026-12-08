@@ -447,6 +447,10 @@ async def paper_duplicate(db: AsyncSession, plant_id: str | None, serial: Any, u
     return None
 
 
+SERIAL_REQUIRED = ("Enter the PTW serial no. printed on the paper. It is how the system stops the same paper "
+                   "permit being registered twice.")
+
+
 def duplicate_message(serial: Any, dup: Permit) -> str:
     return (f"Paper permit no. {str(serial).strip()} is already digitised as {dup.number}. "
             "Open that permit instead; to digitise it again, cancel that one first.")
@@ -492,6 +496,9 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
         issues.insert(0, vi)
     if len((body.get("workDescription") or "").strip()) < 10:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The work description needs at least 10 characters.")
+    if _serial_key(body.get("paperSerialNo")) is None:  # without it the duplicate check cannot work
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {
+            "message": SERIAL_REQUIRED, "issues": [jsl_cwp.Issue("workType", SERIAL_REQUIRED, blocking=True).as_dict()]})
     dup = await paper_duplicate(db, plant_id, body.get("paperSerialNo"), rec["unit"], vf)
     if dup is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, duplicate_message(body.get("paperSerialNo"), dup))

@@ -927,3 +927,41 @@ async def test_import_refuses_a_paper_closed_on_paper(monkeypatch):
     with pytest.raises(HTTPException) as e:
         await fmt.import_paper(NoWrites(), None, body)
     assert e.value.status_code == 422 and "Permit Receiver" in e.value.detail["message"]
+
+
+async def test_import_refuses_a_paper_without_its_serial(monkeypatch):
+    """The paper's serial no. is what stops the same paper being registered twice: without
+    it the duplicate check cannot work, so a blank one is refused before anything is written."""
+    from fastapi import HTTPException
+
+    from app.services.ptw_formats import service as fmt
+
+    async def plant_format(db, plant_id):
+        return jsl_cwp.FORMAT_CODE
+
+    async def readiness(db):
+        return {"ready": True}
+
+    async def unit_required(db, plant_id):
+        return False
+
+    monkeypatch.setattr(fmt, "plant_format", plant_format)
+    monkeypatch.setattr(fmt, "readiness", readiness)
+    monkeypatch.setattr(fmt, "unit_required", unit_required)
+
+    class NoWrites:
+        def __getattr__(self, name):
+            raise AssertionError(f"db.{name} used for a paper without its serial")
+
+    far = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    body = {"plantId": "plant-nw", "record": _record(["WORK_AT_HEIGHT"]),
+            "validFrom": f"{far}T09:00", "validTo": f"{far}T12:00",
+            "receiverId": "u-r", "issuerId": "u-i", "areaInchargeId": "u-a",
+            "location": "EOT Crane No. 4 bay", "workDescription": "Replace LT brake liners on EOT crane 4",
+            "signatures": _sig("receiver", "issuer", "areaIncharge")}
+    for serial in (None, "", "   "):
+        body["paperSerialNo"] = serial
+        with pytest.raises(HTTPException) as e:
+            await fmt.import_paper(NoWrites(), None, body)
+        assert e.value.status_code == 422 and "serial no." in e.value.detail["message"], serial
+
