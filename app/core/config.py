@@ -21,6 +21,9 @@ class Settings(BaseSettings):
 
     database_url: str
     database_url_sync: str | None = None
+    # SQLAlchemy pool per worker (app/core/db.py). Lower both on a shared database server.
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
 
     jwt_secret: str = Field(..., min_length=16)
     jwt_algorithm: str = "HS256"

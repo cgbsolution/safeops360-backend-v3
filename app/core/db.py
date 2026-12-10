@@ -27,14 +27,15 @@ _disable_pstmt_cache = _is_transaction_pooler(_async_url)
 # typical small dashboard load. With Supabase pooler latency at ~30-50ms
 # RTT from India, we want enough connections to keep concurrent requests
 # from waiting on the pool. pool_recycle=1800 (30 min) avoids Supabase's
-# idle-connection reaper.
+# idle-connection reaper. DB_POOL_SIZE / DB_MAX_OVERFLOW lower it on a database server shared
+# with other apps (a small Azure Postgres allows ~50 connections in all).
 engine = create_async_engine(
     _async_url,
     echo=False,
     pool_pre_ping=True,
     pool_recycle=1800,
-    pool_size=10,
-    max_overflow=20,
+    pool_size=settings.db_pool_size,
+    max_overflow=settings.db_max_overflow,
     pool_timeout=30,
     connect_args=(
         {"statement_cache_size": 0, "prepared_statement_cache_size": 0}
