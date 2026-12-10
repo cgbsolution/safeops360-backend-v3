@@ -258,3 +258,64 @@ def test_detect_topics():
 def test_match_chemicals_understands_plant_shorthand():
     assert set(svc.match_chemicals("Can HNO3 sit next to HF?", REGISTER)) == {"h1", "h2"}
     assert svc.match_chemicals("caustic spill response", REGISTER) == ["h3"]
+
+
+# ── Register-wide questions (no chemical named) ───────────────────────────────
+OVERVIEW_REG = [
+    {"id": "o1", "chemicalName": "Hydrochloric acid 33%", "casNumber": "7647-01-0", "storage": "Acid yard / Bay 1",
+     "sdsStatus": "CURRENT", "secondaryContainmentPresent": True, "quantityStored": 100, "maxAllowableQty": 150, "unit": "L"},
+    {"id": "o2", "chemicalName": "Sodium hydroxide 48%", "casNumber": "1310-73-2", "storage": "ETP store",
+     "sdsStatus": "MISSING", "secondaryContainmentPresent": False, "quantityStored": 200, "maxAllowableQty": 150,
+     "unit": "L", "overMax": True},
+    {"id": "o3", "chemicalName": "Nitric acid 68%", "casNumber": "7697-37-2", "storage": None,
+     "sdsStatus": "EXPIRED", "secondaryContainmentPresent": True},
+]
+
+
+def _overview():
+    return [svc.overview_row(r) for r in OVERVIEW_REG]
+
+
+def test_no_chemical_named_matches_nothing():
+    assert svc.match_chemicals("Which chemicals have no SDS?", OVERVIEW_REG) == []
+
+
+def test_overview_answers_which_chemicals_have_no_sds():
+    out = svc.shape_advisor_response(question="Which chemicals have no SDS?", facts=[], compat=None, ai=None,
+                                     ai_configured=False, overview=_overview())
+    assert "Sodium hydroxide 48%" in out["answer"] and "ETP store" in out["answer"]
+    assert "Hydrochloric" not in out["answer"] and "none of the chemicals" not in out["answer"].lower()
+
+
+def test_overview_expired_sds_over_max_and_containment():
+    ov = _overview()
+    text, ids = svc.overview_answer("Which SDS have expired?", ov)
+    assert ids == ["o3"] and "expired" in text
+    text, ids = svc.overview_answer("Which chemicals are stored over the maximum allowed quantity?", ov)
+    assert ids == ["o2"] and "200 stored, max 150 L" in text
+    text, ids = svc.overview_answer("Which chemicals lack secondary containment?", ov)
+    assert ids == ["o2"]
+    text, ids = svc.overview_answer("Tell me about the register", ov)
+    assert ids == [] and "does not name a chemical" in text
+
+
+def test_overview_none_match_says_so():
+    text, ids = svc.overview_answer("Which chemicals have no SDS?", [svc.overview_row(OVERVIEW_REG[0])])
+    assert ids == [] and "none" in text.lower()
+
+
+def test_overview_ai_cites_only_named_rows():
+    facts = [_fact(r["id"], r["chemicalName"]) for r in OVERVIEW_REG]
+    out = svc.shape_advisor_response(question="Which chemicals have no SDS?", facts=facts, compat=None,
+                                     ai={"answer": "Sodium hydroxide 48% has no SDS.", "usedRecordIds": ["o2"]},
+                                     ai_configured=True, overview=_overview())
+    assert out["aiUsed"] and [c["id"] for c in out["citations"]] == ["o2"]
+    # An answer that names no record cites nothing (not the whole register).
+    out = svc.shape_advisor_response(question="Which chemicals have no SDS?", facts=facts, compat=None,
+                                     ai={"answer": "All have one."}, ai_configured=True, overview=_overview())
+    assert out["citations"] == []
+
+
+def test_overview_prompt_carries_the_register():
+    p = svc.build_advisor_prompt("Which chemicals have no SDS?", [], None, "JSL Hisar", overview=_overview())
+    assert "registerOverview" in p and "MISSING" in p and "Sodium hydroxide 48%" in p

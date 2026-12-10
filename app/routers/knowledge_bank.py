@@ -1174,7 +1174,9 @@ class AskIn(BaseModel):
     documentId: str | None = None
 
 
-async def _ask_candidates(db: AsyncSession, body: AskIn, limit: int = 12) -> list[dict[str, Any]]:
+async def _ask_candidates(db: AsyncSession, body: AskIn, limit: int = 12) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(documents with text to search, matching documents whose text could not
+    be read, e.g. a scanned PDF: those cannot answer and are named instead)."""
     conds: list[Any] = [KbDocument.isDeleted.is_(False), KbDocument.status == "PUBLISHED", KbDocument.currentVersionId.is_not(None)]
     if body.documentId:
         conds.append(KbDocument.id == body.documentId)
@@ -1193,18 +1195,30 @@ async def _ask_candidates(db: AsyncSession, body: AskIn, limit: int = 12) -> lis
     if not rows and body.documentId:
         rows = (await db.execute(base.where(*conds))).all()
     if not rows:
-        return []
+        return [], []
     vers = {v.id: v for v in (await db.execute(
         select(KbDocumentVersion.id, KbDocumentVersion.versionNo, KbDocumentVersion.extractedText)
         .where(KbDocumentVersion.id.in_([r.currentVersionId for r in rows]))
     )).all()}
-    out = []
+    out, unreadable = [], []
     for r in rows:
         v = vers.get(r.currentVersionId)
         if v is not None and v.extractedText:
             out.append({"documentId": r.id, "docNo": r.docNo, "title": r.title, "versionId": v.id,
                         "versionNo": v.versionNo, "text": v.extractedText})
-    return out
+        else:
+            unreadable.append({"documentId": r.id, "docNo": r.docNo, "title": r.title})
+    return out, unreadable
+
+
+def _unreadable_note(docs: list[dict[str, Any]]) -> str | None:
+    if not docs:
+        return None
+    names = ", ".join(f'{d["docNo"]} "{d["title"]}"' for d in docs[:3]) + (" and others" if len(docs) > 3 else "")
+    one = len(docs) == 1
+    return (f"{names} {'matches' if one else 'match'} your question, but {'its' if one else 'their'} text could not "
+            "be read (for example a scanned PDF), so Q&A cannot search "
+            f"{'it' if one else 'them'}. Upload a text PDF or Word version as a new version of the document.")
 
 
 @router.post("/ask")
@@ -1214,11 +1228,24 @@ async def ask(body: AskIn, user: User = Depends(get_current_user), db: AsyncSess
     the best-matching passages, so the page degrades to a passage search."""
     await _require(db, user, READ)
     question = re.sub(r"\s+", " ", body.question).strip()
-    docs = await _ask_candidates(db, body)
+    docs, unreadable = await _ask_candidates(db, body)
     passages = await asyncio.to_thread(svc.rank_passages, question, docs)
+    scope_note = None
+    if not passages and body.categoryId and not body.documentId:
+        # Nothing in the chosen category: a document filed under another one
+        # must not make the bank look silent. Search everything, and say so.
+        wide_docs, wide_unreadable = await _ask_candidates(db, body.model_copy(update={"categoryId": None}))
+        passages = await asyncio.to_thread(svc.rank_passages, question, wide_docs)
+        unreadable = unreadable or wide_unreadable
+        if passages:
+            scope_note = "Nothing in the chosen category answers this, so the whole knowledge bank was searched."
     base = {"question": question, "passages": svc.passages_out(passages), "aiAvailable": ai.is_configured()}
+    if scope_note:
+        base["scopeNote"] = scope_note
     if not passages:
-        return {**base, "covered": False, "answer": svc.NOT_COVERED, "citations": [], "sources": [], "mode": "none"}
+        out = {**base, "covered": False, "answer": svc.NOT_COVERED, "citations": [], "sources": [], "mode": "none"}
+        note = _unreadable_note(unreadable)
+        return {**out, "message": note} if note else out
     if not ai.is_configured():
         return {**base, "covered": False, "answer": None, "citations": [], "sources": [], "mode": "passages",
                 "message": "AI answers are not available right now. These are the passages that best match your question."}
@@ -1230,4 +1257,6 @@ async def ask(body: AskIn, user: User = Depends(get_current_user), db: AsyncSess
     if result is None:
         return {**base, "covered": False, "answer": None, "citations": [], "sources": [], "mode": "passages",
                 "message": "Could not compose an answer right now. These are the passages that best match your question."}
-    return {**base, **svc.format_answer(result, passages), "mode": "answer"}
+    out = {**base, **svc.format_answer(result, passages), "mode": "answer"}
+    note = None if out["covered"] else _unreadable_note(unreadable)
+    return {**out, "message": note} if note else out

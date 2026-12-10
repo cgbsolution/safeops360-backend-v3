@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     # Re-validate the licence on this cadence (seconds). Catches expiry roll-over
     # and clock-tamper between boots without a restart.
     licence_recheck_seconds: int = 3600
+    # The organisation's Super Admin — the one account that decides which
+    # modules and screens the organisation uses (Organisation → Modules).
+    # Authority normally comes from the SUPER_ADMIN role / ORGANISATION.MODULES
+    # grant; this email is the break-glass path so an RBAC edit or reseed can
+    # never leave the organisation with nobody able to reach that screen.
+    # Must match SUPER_ADMIN_EMAIL on the Next.js side.
+    super_admin_email: str = "info@cgbindia.com"
     # P2-1 background scheduler. Default off (opt-in) so a shared dev DB isn't
     # mutated by interval jobs; on-prem deployments set SCHEDULER_ENABLED=true.
     scheduler_enabled: bool = False

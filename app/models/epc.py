@@ -137,7 +137,11 @@ class ContractorCompany(Base, IdMixin):
 class ContractorWorker(Base, IdMixin):
     __tablename__ = "ContractorWorker"
 
-    tenantId: Mapped[str | None] = mapped_column(String)
+    # The table (prisma ContractorWorker) has these NOT NULL with DB defaults,
+    # but the ORM sends an explicit NULL for an unset column with no default:
+    # registering a worker without them failed with a 500. Mirror the DB
+    # defaults here.
+    tenantId: Mapped[str | None] = mapped_column(String, default="default")
     contractorCompanyId: Mapped[str] = mapped_column(
         ForeignKey("ContractorCompany.id"), nullable=False, index=True
     )
@@ -156,8 +160,8 @@ class ContractorWorker(Base, IdMixin):
     esicNumber: Mapped[str | None] = mapped_column(String)
 
     mobileNumber: Mapped[str | None] = mapped_column(String)
-    emergencyContactName: Mapped[str | None] = mapped_column(String)
-    emergencyContactPhone: Mapped[str | None] = mapped_column(String)
+    emergencyContactName: Mapped[str | None] = mapped_column(String, default="")
+    emergencyContactPhone: Mapped[str | None] = mapped_column(String, default="")
     emergencyContactRelation: Mapped[str | None] = mapped_column(String)
     homeAddress: Mapped[str | None] = mapped_column(String)
     homeDistrict: Mapped[str | None] = mapped_column(String)
@@ -165,7 +169,7 @@ class ContractorWorker(Base, IdMixin):
 
     primaryTrade: Mapped[str | None] = mapped_column(String)
     secondaryTrades: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    yearsExperience: Mapped[int | None] = mapped_column(Integer)
+    yearsExperience: Mapped[int | None] = mapped_column(Integer, default=0)
     educationLevel: Mapped[str | None] = mapped_column(String)
     itiTrade: Mapped[str | None] = mapped_column(String)
     itiCertificateUrl: Mapped[str | None] = mapped_column(String)

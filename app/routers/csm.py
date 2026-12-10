@@ -515,8 +515,9 @@ def worker_dict(w: ContractorWorker) -> dict[str, Any]:
 
 class WorkerIn(BaseModel):
     fullName: str = Field(min_length=2, max_length=120)
-    primaryTrade: str | None = None
-    mobileNumber: str | None = None
+    # Both are NOT NULL in the ContractorWorker table.
+    primaryTrade: str = Field(min_length=2, max_length=80)
+    mobileNumber: str = Field(pattern=r"^\+?[0-9][0-9 -]{6,18}[0-9]$")
     aadhaarLast4: str | None = Field(None, pattern=r"^\d{4}$")
     medicalValidUntil: datetime | None = None
 
@@ -543,8 +544,8 @@ async def register_worker(cid: str, body: WorkerIn, user: User = Depends(get_cur
             raise HTTPException(409, f"A worker with Aadhaar ending {body.aadhaarLast4} is already registered ({dup.workerCode})")
     code = await next_number(db, column=ContractorWorker.workerCode, stem=f"CW-{svc.utcnow().year}-")
     w = ContractorWorker(
-        contractorCompanyId=cid, workerCode=code, fullName=body.fullName.strip(), primaryTrade=body.primaryTrade,
-        mobileNumber=body.mobileNumber, aadhaarLast4=body.aadhaarLast4, secondaryTrades=[],
+        contractorCompanyId=cid, workerCode=code, fullName=body.fullName.strip(), primaryTrade=body.primaryTrade.strip(),
+        mobileNumber=body.mobileNumber.strip(), aadhaarLast4=body.aadhaarLast4, secondaryTrades=[],
         medicalFitnessRecords=[], currentMedicalValidUntil=body.medicalValidUntil, overallStatus="active",
         rosterStatus="active", trainingCertificates=[], competencyRecords=[], ppeIssuances=[], createdById=user.id,
     )

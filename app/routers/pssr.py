@@ -87,7 +87,14 @@ def _plant_where(col, plants: list[str] | None):
 
 
 def _iso(d: datetime | None) -> str | None:
-    return d.isoformat() if d else None
+    """ISO string with its zone. The columns are zone-less timestamps holding
+    UTC, so a naive value read back is UTC: without the offset the browser
+    reads it as local time and shows it 5 h 30 min early in IST."""
+    if d is None:
+        return None
+    if isinstance(d, datetime) and d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.isoformat()
 
 
 def _check_choice(value: str | None, allowed: tuple[str, ...], field: str) -> None:

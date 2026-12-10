@@ -76,3 +76,33 @@ class FactoryModuleEntitlement(Base, IdMixin, TimestampMixin):
     validFrom: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     validUntil: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updatedBy: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class OrganisationModuleEntitlement(Base, IdMixin, TimestampMixin):
+    """Super-Admin-managed ORGANISATION-WIDE module and screen visibility,
+    *within* the signed-licence ceiling and *above* the per-factory layer.
+
+    One organisation, many plants. The Super Admin decides which modules and
+    which individual screens the organisation uses at all; turning one off here
+    hides it at every plant, for every role.
+
+    Opt-out semantics, like FactoryModuleEntitlement: a row exists only once the
+    Super Admin has set something. No row = on (inherited from the licence), so
+    an install with no rows behaves exactly as before this layer existed.
+
+    `moduleCode` holds either a licence module code (`CAMS`) or a screen key
+    namespaced `NAV:<href>` (`NAV:/cams/calendar`) — see org_entitlements.
+
+    Like the per-factory layer this can only ever RESTRICT; it can never grant a
+    module the licence doesn't include (build prompt §5.3).
+    """
+
+    __tablename__ = "OrganisationModuleEntitlement"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=gen_id)
+    moduleCode: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Internal note shown only on the Super Admin screen — end users always get
+    # the generic "contact your Super Admin" message.
+    note: Mapped[str | None] = mapped_column(String, nullable=True)
+    updatedBy: Mapped[str | None] = mapped_column(String, nullable=True)

@@ -370,3 +370,13 @@ def test_quote_matching_tolerates_typography_only():
 def test_vocabularies_have_no_duplicates():
     assert len(set(svc.DOC_TYPES.values())) == len(svc.DOC_TYPES)
     assert len({c[0] for c in svc.DEFAULT_CATEGORIES}) == len({c[1] for c in svc.DEFAULT_CATEGORIES}) == 10
+
+
+def test_unreadable_documents_are_named_not_silent():
+    from app.routers.knowledge_bank import _unreadable_note
+
+    assert _unreadable_note([]) is None
+    one = _unreadable_note([{"documentId": "d1", "docNo": "KB-SOP-0001", "title": "Hot work"}])
+    assert one and "KB-SOP-0001" in one and "could not be read" in one and "its text" in one
+    many = _unreadable_note([{"documentId": f"d{i}", "docNo": f"KB-{i}", "title": "t"} for i in range(5)])
+    assert "and others" in many and "their text" in many

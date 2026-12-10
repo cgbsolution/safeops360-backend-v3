@@ -182,6 +182,40 @@ async def list_hazmat(profile_id: str, user: User = Depends(get_current_user), d
     return [svc.hazmat_out(h) for h in rows]
 
 
+def _norm(v: str | None) -> str:
+    return " ".join((v or "").split()).casefold()
+
+
+async def _cas_conflict(
+    db: AsyncSession, profile_id: str, cas: str | None, name: str | None,
+    building: str | None, room: str | None, exclude_id: str | None = None,
+) -> str | None:
+    """A CAS number identifies one chemical. Refuse it on another chemical, or
+    the same chemical twice in the same store; the same chemical held in a
+    second store is a separate inventory line and stays allowed."""
+    cas_key = "".join((cas or "").split())
+    if not cas_key:
+        return None
+    q = (
+        select(HazardousMaterial)
+        .where(HazardousMaterial.factoryProfileId == profile_id)
+        .where(HazardousMaterial.isDeleted.is_(False))
+    )
+    if exclude_id:
+        q = q.where(HazardousMaterial.id != exclude_id)
+    for other in (await db.execute(q)).scalars().all():
+        if "".join((other.casNumber or "").split()) != cas_key:
+            continue
+        where = " / ".join(x for x in (other.storageBuilding, other.storageRoom) if x) or "no storage location"
+        if _norm(other.chemicalName) != _norm(name):
+            return (f"CAS {cas_key} is already registered as \"{other.chemicalName}\" ({where}). "
+                    "A CAS number identifies one chemical: check the number, or edit that entry.")
+        if (_norm(other.storageBuilding), _norm(other.storageRoom)) == (_norm(building), _norm(room)):
+            return (f"\"{other.chemicalName}\" (CAS {cas_key}) is already registered at {where}. "
+                    "Edit that entry instead of adding it again.")
+    return None
+
+
 @router.post("/profiles/{profile_id}/hazmat", response_model=Sx.HazmatOut, status_code=201)
 async def create_hazmat(
     profile_id: str, body: Sx.HazmatCreate, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
@@ -190,6 +224,9 @@ async def create_hazmat(
     errors = svc.validate_hazmat(body.model_dump())
     if errors:
         raise HTTPException(400, "; ".join(errors))
+    dup = await _cas_conflict(db, p.id, body.casNumber, body.chemicalName, body.storageBuilding, body.storageRoom)
+    if dup:
+        raise HTTPException(409, dup)
     h = HazardousMaterial(factoryProfileId=p.id, siteId=p.siteId, createdBy=user.id, **body.model_dump())
     db.add(h)
     await db.commit()
@@ -207,6 +244,11 @@ async def update_hazmat(
     errors = svc.validate_hazmat(merged)
     if errors:
         raise HTTPException(400, "; ".join(errors))
+    if {"casNumber", "chemicalName", "storageBuilding", "storageRoom"} & set(data):
+        dup = await _cas_conflict(db, h.factoryProfileId, merged.get("casNumber"), merged.get("chemicalName"),
+                                  merged.get("storageBuilding"), merged.get("storageRoom"), exclude_id=h.id)
+        if dup:
+            raise HTTPException(409, dup)
     _apply(h, data, user)
     await db.commit()
     await db.refresh(h)

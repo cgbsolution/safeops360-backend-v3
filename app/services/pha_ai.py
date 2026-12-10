@@ -24,7 +24,9 @@ from app.services import pha_library as lib
 
 log = logging.getLogger(__name__)
 
-MAX_SUGGESTIONS = 12
+# 12 full rows took ~30-60 s and could overrun the token cap (cut-off JSON =
+# "unavailable"); 8 short rows come back in well under the proxy's limit.
+MAX_SUGGESTIONS = 8
 _MAX_TEXT = 1200
 
 _SYSTEM = (
@@ -45,7 +47,8 @@ _SYSTEM = (
     "(equipment failure, control failure, human error), the worst credible consequence assuming safeguards "
     "fail, and existing safeguards typically present (alarms, trips, interlocks, relief, procedures). "
     "Rate severity and likelihood on the scales given, BEFORE recommendations. Do not invent plant tag "
-    "numbers. Be concise and concrete. Respond ONLY as JSON: "
+    "numbers. Be concise and concrete: causes, consequences, safeguards and recommendation one or two "
+    "short sentences each (under 30 words). Respond ONLY as JSON: "
     '{"suggestions": [{"guideword": "...", "parameter": "...", "deviation": "...", "causes": "...", '
     '"consequences": "...", "safeguards": "...", "severity": 1, "likelihood": 1, "recommendation": "..."}]}'
 )
@@ -145,7 +148,7 @@ async def suggest_for_node(
         return None
     prompt = build_prompt(study=study, node=node, matrix=matrix, existing=[t for _, _, t in existing])
     started = time.monotonic()
-    raw = await complete_json(system=_SYSTEM, user=prompt, max_tokens=3000)
+    raw = await complete_json(system=_SYSTEM, user=prompt, max_tokens=4000)
     log.info("pha.ai_suggest node=%s ok=%s ms=%d", node.get("id"), raw is not None, int((time.monotonic() - started) * 1000))
     if raw is None:
         return None

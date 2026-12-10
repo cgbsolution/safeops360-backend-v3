@@ -44,6 +44,7 @@ CALL_ATTEMPTS = 2
 
 _WT = ", ".join(w["code"] for w in jsl_cwp.WORK_TYPES)
 _CHECKS = "\n".join(f"  {c['code']}: {c['text']}" for c in jsl_cwp.SAFETY_CHECKS)
+_DETAILS = ", ".join(f"the {c['detail']} for {c['code']}" for c in jsl_cwp.SAFETY_CHECKS if c.get("detail"))
 _CLOSURE = ", ".join(f"{c['code']} ({c['text']})" for c in jsl_cwp.CLOSURE_ITEMS)
 _BACK_ITEMS = "\n".join(
     f"  ({b['code']}) {b['title']}: " + " | ".join(f"{i['code']}={i['text']}" for i in b["items"])
@@ -51,29 +52,32 @@ _BACK_ITEMS = "\n".join(
 )
 
 FRONT_SYSTEM = f"""You transcribe the FRONT side of a paper "Common Work Permit" of Jindal Stainless Limited, Hisar
-(plant HRD & CRD, as per IS 17893:2023) into JSON. You may also be shown the back side; ignore it here.
+(plant HRD & CRD, Ref.- IS 17893:2023) into JSON. You may also be shown the back side; ignore it here.
 Read printed text, ticks (☑ ✓ ✗ filled boxes) and handwriting.
 
 Respond with ONLY one JSON object, no prose:
 {{
   "isPermit": true,
+  "printedCheck13": "<the first eight PRINTED words of safety check line 13>",
   "serialNo": {{"v": "<PTW Serial No. as written or null>", "c": 0.0}},
   "unit": {{"v": "HRD|CRD|null", "c": 0.0}},
   "workTypes": {{"v": ["<codes ticked>"], "c": 0.0}},
   "otherWorkType": {{"v": "<text after Other: or null>", "c": 0.0}},
   "dateFrom": {{"v": "DD/MM/YYYY or null", "c": 0.0}}, "dateTo": {{"v": "DD/MM/YYYY or null", "c": 0.0}},
   "timeFrom": {{"v": "HH:MM 24h or null", "c": 0.0}}, "timeTo": {{"v": "HH:MM 24h or null", "c": 0.0}},
-  "shift": {{"v": "A|B|C|null", "c": 0.0}},
+  "shift": {{"v": "GENERAL|A|B|C|null", "c": 0.0}},
   "location": {{"v": "...", "c": 0.0}},
+  "department": {{"v": "<written after Department:- on the Location line, or null>", "c": 0.0}},
+  "contractor": {{"v": "<written after Contractor / Agency (if any):-, or null>", "c": 0.0}},
   "workDescription": {{"v": "...", "c": 0.0}},
   "checks": {{"S1": {{"a": "Y|N|NA|null", "d": "<write-in on the line or null>", "c": 0.0}}, ...one per S1..S13}},
   "loto": {{"sheetAttached": "YES|NO|null", "rows": [{{"control": "...", "lockNo": "...", "tagged": "Y|N|null", "remarks": "...", "c": 0.0}}],
            "confirm": {{"signed": false, "name": "<or null>", "at": "DD/MM/YYYY HH:MM or null"}}}},
   "gas": [{{"time": "HH:MM", "o2": <number or null>, "lel": <number or null>, "toxicGas": "<CO|H2S|...|null>", "toxicPpm": <number or null>, "tester": "<name or null>", "c": 0.0}}],
-  "persons": [{{"name": "...", "htFit": true, "c": 0.0}}],
-  "declaration": {{"receiver": {{"name": "...", "signed": false, "at": "DD/MM/YYYY HH:MM or null"}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
+  "persons": [{{"name": "...", "signed": false, "htFit": true, "c": 0.0}}],
+  "declaration": {{"receiver": {{"name": "...", "department": "<or null>", "signed": false, "at": "DD/MM/YYYY HH:MM or null"}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
   "closure": {{"items": {{"<code>": true}}, "receiver": {{...}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
-  "handover": [{{"date": "DD/MM/YYYY", "timeFrom": "HH:MM", "timeTo": "HH:MM", "receiverName": "...", "issuerName": "..."}}],
+  "handover": [{{"date": "DD/MM/YYYY", "timeFrom": "HH:MM", "timeTo": "HH:MM", "receiverName": "...", "receiverSigned": false, "issuerName": "...", "issuerSigned": false}}],
   "unreadable": ["<key>", ...],
   "notes": "<one short sentence or null>"
 }}
@@ -83,13 +87,20 @@ Codes:
   "Lifting / Rigging" = LIFTING_RIGGING, "Electrical Shutdown" = ELECTRICAL_SHUTDOWN, "Confined Space Entry" = CONFINED_SPACE.
 - checks, in order:
 {_CHECKS}
-  "a" is the ticked column (Yes = Y, No = N, NA = NA). "d" is the handwriting on the line (HIRA/JSA Doc. No. for S1,
-  the PPE list for S7, the specification for S11). Handwriting written just above a printed line belongs to that line.
+  "a" is the ticked column (Yes = Y, No = N, NA = NA). "d" is the handwriting on the line ({_DETAILS}).
+  Handwriting written just above a printed line belongs to that line.
+  Lines 11 and 13 are printed on two lines, with their Yes / No / NA boxes beside the middle of the row: read
+  their tick from those three boxes only. The "LOTO sheet attached: Yes / No" tick printed just below line 13 is
+  loto.sheetAttached, never line 13's answer.
+- shift: the ticked box among General, A, B, C ("General" = GENERAL).
 - Copy reference numbers (HIRA/JSA Doc. No., lock numbers, serial no.) exactly, character by character: never add,
   drop or change a character, and never turn a number into a year (e.g. "014" stays "014").
 - closure.items: the ticked boxes among {_CLOSURE}; ticked = true, blank = false.
-- signed: true only when a signature (handwritten mark) is in that person's Signature box. name = the name written.
-- persons htFit: the "Ht fit" box is ticked.
+- signed: true only when a signature (handwritten mark) is in that person's Signature box. name = the name written;
+  department = what is written after Department:- on that person's row.
+- persons: one entry per filled row of PERSONS ON THE JOB (rows 1-5 left, 6-10 right). signed = a mark in that row's
+  Sign box. htFit = the "Yes" box under Height Fitness is ticked (the "NA" box or a blank = false).
+- handover: the rows under PERMIT HANDOVER / EXTENSION; receiverSigned / issuerSigned = a mark in that Sign box.
 - Dates on this form are day-first. Times as written, converted to 24 h. Read every digit of a date on its own
   (0 and 2, 1 and 7, 3 and 8 look alike in handwriting); the header, declaration and gas-log dates of one permit
   are usually the same day.
@@ -123,6 +134,10 @@ Respond with ONLY one JSON object:
 
 Rules:
 - "D" = the Done box is ticked; "NA" = the NA box is ticked; null = neither (blank). Include only lines that carry a tick.
+- Lines are listed above in printed order, top to bottom within each block; a long line wraps over two or three
+  printed lines and has ONE pair of boxes.
+- allBlocksCompleted: the "All applicable blocks completed" box under CHECKLIST VERIFIED BY is ticked.
+- verified: the names written (and a signature mark = signed) under CHECKLIST VERIFIED BY.
 - Transcribe only; never infer. blockConfidence: how sure you are of the ticks in that block (0..1).
 - Most blocks are left completely blank on a permit (their type of work was not ticked): leave every line of such a
   block out. "NA" only where the NA box itself carries a tick mark.
@@ -192,7 +207,22 @@ def _signed_dt(s: Any) -> str | None:
 
 def _person(d: Any) -> dict[str, Any]:
     d = d if isinstance(d, dict) else {}
-    return {"name": base._clean_str(d.get("name"), 120), "signed": bool(d.get("signed")), "at": _signed_dt(d.get("at"))}
+    return {"name": base._clean_str(d.get("name"), 120), "signed": bool(d.get("signed")), "at": _signed_dt(d.get("at")),
+            "department": _plain_dashes(base._clean_str(d.get("department"), 120))}
+
+
+# The client's draft form (version 1) has safety check 13 "Checklist on the BACK side completed
+# ..." where the final form has "All applicable energy sources ... (LOTO)". Its checks 11-13
+# mean other things and its back side has other lines, so it is not read as the final form.
+_DRAFT_CHECK13 = re.compile(r"check ?list|back ?side", re.I)
+DRAFT_FORM_MESSAGE = ("This paper is the older draft of the Common Work Permit (its safety check 13 is about the back-side "
+                      "checklist; on the current form it is about LOTO, and checks 11 and 12 differ too). Its ticks "
+                      "would be recorded against the wrong checks, so it is not read. Use the current printed form, or "
+                      "fill the permit in the tool.")
+
+
+def draft_layout(printed_check13: Any) -> bool:
+    return bool(_DRAFT_CHECK13.search(str(printed_check13 or "")))
 
 
 def _unique(rows: list[dict[str, Any]], key) -> list[dict[str, Any]]:
@@ -246,7 +276,8 @@ def _plain_dashes(v: str | None) -> str | None:
 def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("isPermit") is False:
         return {"isPermit": False}
-    out: dict[str, Any] = {"isPermit": True, "conf": {}, "unreadable": [], "notes": base._clean_str(data.get("notes"), 300)}
+    out: dict[str, Any] = {"isPermit": True, "conf": {}, "unreadable": [], "notes": base._clean_str(data.get("notes"), 300),
+                           "draftForm": draft_layout(data.get("printedCheck13"))}
     conf = out["conf"]
 
     def take(key: str, clean=lambda v: base._clean_str(v, 2000)):
@@ -270,8 +301,10 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     out["validFrom"], out["validTo"] = _dt_local(df, tf), _dt_local(dt, tt)
     conf["validFrom"] = min(conf.get("dateFrom", 0), conf.get("timeFrom", 0))
     conf["validTo"] = min(conf.get("dateTo", 0) or conf.get("dateFrom", 0), conf.get("timeTo", 0))
-    out["shift"] = take("shift", lambda v: (base._clean_str(v, 2) or "").upper() or None)
+    out["shift"] = take("shift", jsl_cwp.clean_shift)
     out["location"] = take("location", lambda v: _plain_dashes(base._clean_str(v, 300)))
+    out["department"] = take("department", lambda v: _plain_dashes(base._clean_str(v, 120)))
+    out["contractor"] = take("contractor", lambda v: _plain_dashes(base._clean_str(v, 160)))
     out["workDescription"] = take("workDescription", lambda v: _plain_dashes(base._clean_str(v, 2000)))
 
     checks, cconf = {}, {}
@@ -315,7 +348,7 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     for p in (data.get("persons") or [])[: jsl_cwp.MAX_PERSONS]:
         if isinstance(p, dict) and base._clean_str(p.get("name"), 120):
             persons.append({"name": base._clean_str(p.get("name"), 120), "htFit": bool(p.get("htFit")),
-                            "c": base._conf(p.get("c"), 0.5)})
+                            "signed": bool(p.get("signed")), "c": base._conf(p.get("c"), 0.5)})
     out["persons"] = _unique(persons, lambda p: base.norm_name(p["name"]))
 
     decl = data.get("declaration") if isinstance(data.get("declaration"), dict) else {}
@@ -329,7 +362,9 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
         if isinstance(h, dict) and any(h.get(k) for k in ("date", "timeFrom", "timeTo")):
             hand.append({"date": base._clean_str(h.get("date"), 20), "timeFrom": _time(h.get("timeFrom")),
                          "timeTo": _time(h.get("timeTo")), "receiverName": base._clean_str(h.get("receiverName"), 120),
-                         "issuerName": base._clean_str(h.get("issuerName"), 120)})
+                         "receiverSigned": bool(h.get("receiverSigned")),
+                         "issuerName": base._clean_str(h.get("issuerName"), 120),
+                         "issuerSigned": bool(h.get("issuerSigned"))})
     out["handover"] = _unique(hand, lambda h: (h["date"], h["timeFrom"], h["timeTo"]))
     out["unreadable"] = [str(k)[:40] for k in (data.get("unreadable") or []) if isinstance(k, str)][:40]
     return out
@@ -462,6 +497,24 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     fields: dict[str, Any] = {}
     for k in ("serialNo", "unit", "shift", "location", "workDescription", "validFrom", "validTo", "otherWorkType"):
         fields[k] = field(k, front.get(k))
+
+    # Department and contractor / agency: as written, linked to the plant's masters on a near-exact name.
+    def linked(key: str, options: list[tuple[str, str]], threshold: float, what: str) -> str | None:
+        text = front.get(key)
+        if not text:
+            fields[key] = field(key, None)
+            return None
+        mt = base.match_name(text, options, threshold=threshold)
+        f = field(key, text)
+        if mt.id:
+            f["note"] = f"Matched to {mt.name}"
+        else:
+            f["note"] = f"Kept as written: no {what} has this name."
+        fields[key] = {**f, "linkedId": mt.id, "candidates": mt.candidates}
+        return mt.id
+
+    department_id = linked("department", m.departments, 0.8, "department of this plant")
+    contractor_id = linked("contractor", m.contractors, 0.85, "registered contractor")
     fields["workTypes"] = field("workTypes", front.get("workTypes"))
     doubts, date_warnings = date_doubts(front, today)
     warnings += date_warnings
@@ -504,6 +557,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     for p in front.get("persons") or []:
         mt = base.match_person(p["name"], m.users)
         persons.append({"name": p["name"], "userId": mt.id, "matchedName": mt.name, "htFit": p["htFit"],
+                        "signed": p.get("signed", False),
                         "confidence": round(p["c"], 2), "candidates": [] if mt.id else mt.candidates})
 
     # Gas rows: the time on the paper + the permit's start date.
@@ -540,13 +594,16 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         "otherWorkType": front.get("otherWorkType"),
         "unit": (front.get("unit") or "") if (front.get("unit") or "") in jsl_cwp.UNITS else None,
         "shift": (front.get("shift") or "") if (front.get("shift") or "") in jsl_cwp.SHIFTS else None,
+        "department": front.get("department"),
+        "contractorAgency": front.get("contractor"),
         "safetyChecks": front["safetyChecks"],
         "loto": {"sheetAttached": front["loto"]["sheetAttached"] if front["loto"]["sheetAttached"] in ("YES", "NO") else None,
                  "rows": loto_rows},
         "gasLog": gas,
-        "persons": [{"name": p["name"], "userId": p["userId"], "htFit": p["htFit"]} for p in persons],
+        "persons": [{"name": p["name"], "userId": p["userId"], "htFit": p["htFit"], "signed": p["signed"]} for p in persons],
         "backSide": back_side,
         "otherPrecautions": back.get("otherPrecautions"),
+        "allBlocksCompleted": bool(back.get("allBlocksCompleted")) if back.get("present") else None,
     }
 
     signatures = {
@@ -557,9 +614,12 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         "closureIssuer": {**front["closure"]["issuer"], "writtenName": front["closure"]["issuer"]["name"]},
         "closureAreaIncharge": {**front["closure"]["areaIncharge"], "writtenName": front["closure"]["areaIncharge"]["name"]},
         "lotoConfirm": front["lotoConfirm"],
-        "checklistGasTester": {**((back.get("verified") or {}).get("gasTester") or {}),
-                               "writtenName": ((back.get("verified") or {}).get("gasTester") or {}).get("name")},
     }
+    verified = back.get("verified") or {}
+    for key, src in (("checklistReceiver", "receiver"), ("checklistIssuer", "issuer"),
+                     ("checklistAreaIncharge", "areaIncharge"), ("checklistGasTester", "gasTester")):
+        v = verified.get(src) or {}
+        signatures[key] = {"signed": bool(v.get("signed")), "at": None, "writtenName": v.get("name")}
     for s in signatures.values():
         if "writtenName" in s:
             s.pop("name", None)
@@ -592,6 +652,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         "validFrom": front.get("validFrom"), "validTo": front.get("validTo"),
         "location": front.get("location"), "workDescription": front.get("workDescription"),
         "areaId": area_id, "paperSerialNo": serial,
+        "departmentId": department_id, "contractorCompanyId": contractor_id,
         "fields": fields,
         "checkConfidence": {k: round(v, 2) for k, v in front["conf"].get("checks", {}).items()},
         "blockConfidence": {k: round(v, 2) for k, v in block_conf.items()},

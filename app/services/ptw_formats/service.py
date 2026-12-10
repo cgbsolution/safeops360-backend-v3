@@ -118,10 +118,11 @@ async def plant_code_name(db: AsyncSession, plant_id: str | None) -> tuple[str |
     return (plant.code, plant.name) if plant else (None, None)
 
 
-async def plant_definition(db: AsyncSession, plant_id: str | None) -> dict[str, Any]:
-    """The form as that plant shows it (its own name; HRD / CRD units only at Jindal Hisar)."""
+async def plant_definition(db: AsyncSession, plant_id: str | None, version: int | None = None) -> dict[str, Any]:
+    """The form as that plant shows it (its own name; HRD / CRD units only at Jindal Hisar), in the
+    wording of `version` (a stored record's paper; default the current one)."""
     code, name = await plant_code_name(db, plant_id)
-    return jsl_cwp.definition(code, name)
+    return jsl_cwp.definition(code, name, version)
 
 
 async def unit_required(db: AsyncSession, plant_id: str | None) -> bool:
@@ -180,6 +181,36 @@ async def _user_names(db: AsyncSession, ids: list[str | None]) -> dict[str, str]
         return {}
     rows = (await db.execute(select(User.id, User.name).where(User.id.in_(wanted)))).all()
     return {i: n for i, n in rows}
+
+
+async def _user_departments(db: AsyncSession, ids: list[str | None]) -> dict[str, str]:
+    """User id → the department on their account (User.department), where set."""
+    wanted = sorted({i for i in ids if i})
+    if not wanted:
+        return {}
+    rows = (await db.execute(select(User.id, User.department).where(User.id.in_(wanted)))).all()
+    return {i: d for i, d in rows if d}
+
+
+def _department_text(v: Any) -> str | None:
+    s = " ".join(str(v or "").split())
+    return s[:120] or None
+
+
+async def _master_ids(db: AsyncSession, plant_id: str, department_id: Any, contractor_id: Any) -> tuple[str | None, str | None]:
+    """The department (of this plant) and contractor company picked on the form, or None for an
+    id that is not one: the written text stays on the record either way."""
+    from app.models.epc import ContractorCompany  # noqa: PLC0415
+    from app.models.masters import Department  # noqa: PLC0415
+
+    dep = str(department_id)[:64] if department_id else None
+    con = str(contractor_id)[:64] if contractor_id else None
+    if dep:
+        dep = (await db.execute(select(Department.id).where(Department.id == dep, Department.plantId == plant_id))
+               ).scalar_one_or_none()
+    if con:
+        con = (await db.execute(select(ContractorCompany.id).where(ContractorCompany.id == con))).scalar_one_or_none()
+    return dep, con
 
 
 async def _require_approver(db: AsyncSession, user_id: str, plant_id: str, label: str) -> User:
@@ -373,12 +404,13 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
                             {"message": errs[0].message, "issues": [i.as_dict() for i in issues]})
     await _require_approver(db, issuer_id, plant_id, "Permit Issuer")
     await _require_approver(db, aic_id, plant_id, "Area In-charge")
+    dep_id, con_id = await _master_ids(db, plant_id, body.get("departmentId"), body.get("contractorCompanyId"))
 
     payload = build_permit_create(
         rec, plant_id=plant_id, area_id=body.get("areaId"), location=body.get("location") or "",
         work_description=body.get("workDescription") or "", valid_from=vf, valid_to=vt,
-        receiver_id=user.id, issuer_id=issuer_id, department_id=body.get("departmentId"),
-        contractor_company_id=body.get("contractorCompanyId"), shift_id=await _shift_id_for(db, rec["shift"]),
+        receiver_id=user.id, issuer_id=issuer_id, department_id=dep_id,
+        contractor_company_id=con_id, shift_id=await _shift_id_for(db, rec["shift"]),
         gps=(body.get("gpsLatitude"), body.get("gpsLongitude")),
         hira=(body.get("hiraEntryId") or None, body.get("hiraEntryHazardId") or None),
     )
@@ -388,7 +420,8 @@ async def create_digital(db: AsyncSession, user: User, body: dict[str, Any]) -> 
     now = datetime.now(timezone.utc)
     sig = sig_img
     data = {**rec, "originalValidTo": _iso(vt), "signatures": {
-        "receiver": {"name": user.name, "userId": user.id, "at": _iso(now), "source": "DIGITAL", "signatureImage": sig},
+        "receiver": {"name": user.name, "userId": user.id, "at": _iso(now), "source": "DIGITAL", "signatureImage": sig,
+                     "department": _department_text(getattr(user, "department", None))},
     }, "closure": {}, "handover": []}
     db.add(PermitFormRecord(permitId=permit.id, formatCode=jsl_cwp.FORMAT_CODE, formatVersion=jsl_cwp.VERSION,
                             source="DIGITAL", unit=rec["unit"], areaInchargeId=aic_id, data=data, createdById=user.id))
@@ -506,11 +539,12 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     receiver = await db.get(User, receiver_id)
     if receiver is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Permit Receiver: user not found.")
+    dep_id, con_id = await _master_ids(db, plant_id, body.get("departmentId"), body.get("contractorCompanyId"))
     payload = build_permit_create(
         rec, plant_id=plant_id, area_id=body.get("areaId"), location=body.get("location") or "",
         work_description=body.get("workDescription") or "", valid_from=vf, valid_to=vt,
-        receiver_id=receiver_id, issuer_id=issuer_id, department_id=body.get("departmentId"),
-        contractor_company_id=body.get("contractorCompanyId"), shift_id=await _shift_id_for(db, rec["shift"]),
+        receiver_id=receiver_id, issuer_id=issuer_id, department_id=dep_id,
+        contractor_company_id=con_id, shift_id=await _shift_id_for(db, rec["shift"]),
     )
     opts = CreateOptions(paper_import=True, attach_annexures=False,
                          workflow_record_type=jsl_cwp.WORKFLOW_RECORD_TYPE, start_workflow=False)
@@ -529,12 +563,14 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
         if (sigs_in.get(key) or {}).get("signed"):
             fallback = vf if not key.startswith("closure") else end_default
             signatures[key] = {"name": names.get(uid), "userId": uid, "at": _iso(sig_at(key, fallback)),
-                               "source": "PAPER", "writtenName": (sigs_in.get(key) or {}).get("writtenName")}
+                               "source": "PAPER", "writtenName": (sigs_in.get(key) or {}).get("writtenName"),
+                               "department": _department_text((sigs_in.get(key) or {}).get("department"))}
     loto_sig = sigs_in.get("lotoConfirm") or {}
     if loto_sig.get("signed"):
         signatures["lotoConfirm"] = {"name": loto_sig.get("writtenName"), "at": _iso(sig_at("lotoConfirm", vf)),
                                      "source": "PAPER"}
-    for key in ("checklistGasTester",):
+    # "CHECKLIST VERIFIED BY" under the back side.
+    for key in jsl_cwp.CHECKLIST_SIGNATURE_KEYS:
         if (sigs_in.get(key) or {}).get("signed"):
             signatures[key] = {"name": (sigs_in.get(key) or {}).get("writtenName"), "source": "PAPER"}
 
@@ -546,7 +582,8 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     for h in (body.get("handover") or [])[:jsl_cwp.MAX_HANDOVER_ROWS]:
         if isinstance(h, dict) and any(h.get(k) for k in ("date", "timeFrom", "timeTo")):
             handover.append({k: (str(h.get(k))[:40] if h.get(k) else None)
-                             for k in ("date", "timeFrom", "timeTo", "receiverName", "issuerName")} | {"source": "PAPER"})
+                             for k in ("date", "timeFrom", "timeTo", "receiverName", "issuerName")}
+                            | {k: bool(h.get(k)) for k in ("receiverSigned", "issuerSigned")} | {"source": "PAPER"})
 
     warnings = [i.message for i in issues] + stage_notes + opts.warnings
     data = {**rec, "originalValidTo": _iso(vt), "signatures": signatures,
@@ -704,7 +741,7 @@ def closure_review(permit: Permit, rec_row: PermitFormRecord, review: dict[str, 
                          "fromPermit": False}
     items = {k: v for k, v in (review.get("closure") or {}).get("items", {}).items()}
     has_loto = bool((data.get("loto") or {}).get("rows"))
-    check = jsl_cwp.paper_closure_check(sigs, items, has_loto=has_loto)
+    check = jsl_cwp.paper_closure_check(sigs, items, has_loto=has_loto, version=rec_row.formatVersion)
     warnings = []
     read_serial = review.get("paperSerialNo")
     if rec_row.paperSerialNo and read_serial and not _same_serial(read_serial, rec_row.paperSerialNo):
@@ -743,7 +780,7 @@ async def close_from_paper(db: AsyncSession, user: User, permit: Permit, rec_row
         if code in jsl_cwp.CLOSURE_ITEM_CODES and str(v or "").upper() in ("DONE", "NA"):
             items[code] = str(v).upper()
     has_loto = bool((data.get("loto") or {}).get("rows"))
-    check = jsl_cwp.paper_closure_check(sigs, items, has_loto=has_loto)
+    check = jsl_cwp.paper_closure_check(sigs, items, has_loto=has_loto, version=rec_row.formatVersion)
     if not check["complete"]:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {
             "message": "The closed paper is not complete, so the permit cannot be closed. Missing: "
@@ -836,9 +873,14 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
     ids += [a.approverId for a in approvals] + [e.requestedById for e in extensions] + [e.approvedById for e in extensions]
     names = await _user_names(db, ids)
     _merge_tool_signatures(sigs, permit, approvals, names)
+    # Signed in the tool: the department is the one on the signer's account.
+    depts = await _user_departments(db, [s.get("userId") for s in sigs.values()
+                                         if isinstance(s, dict) and s.get("source") == "DIGITAL"])
     for s in sigs.values():
         if isinstance(s, dict):
             s["hasImage"] = bool(s.pop("signatureImage", None))
+            if s.get("source") == "DIGITAL" and not s.get("department") and depts.get(s.get("userId") or ""):
+                s["department"] = depts[s["userId"]]
 
     handover = list(data.get("handover") or [])
     # Each extension runs from where the validity stood when it was asked for:
@@ -858,10 +900,11 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
         })
         if e.status == "APPROVED" and e.newValidTo:
             prev_end = _db(e.newValidTo)
-    clean = jsl_cwp.clean_record(data)
+    clean = jsl_cwp.clean_record(data, rec_row.formatVersion)
     issues = jsl_cwp.check_record(clean, valid_from=_db(permit.validFrom), valid_to=parse_dt(data.get("originalValidTo")) or _db(permit.validTo),
                                   location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork,
-                                  require_unit=await unit_required(db, getattr(permit, "plantId", None)))
+                                  require_unit=await unit_required(db, getattr(permit, "plantId", None)),
+                                  version=rec_row.formatVersion)
     return {
         "format": rec_row.formatCode, "version": rec_row.formatVersion, "source": rec_row.source,
         "paperSerialNo": rec_row.paperSerialNo, "unit": rec_row.unit,
@@ -925,11 +968,12 @@ async def format_certification_blocker(db: AsyncSession, permit: Permit) -> str 
     if rec is None or rec.formatCode != jsl_cwp.FORMAT_CODE:
         return None
     data = rec.data or {}
-    clean = jsl_cwp.clean_record(data)
+    # Checked on the paper the permit was made on: a draft-form permit still in approval keeps its rules.
+    clean = jsl_cwp.clean_record(data, rec.formatVersion)
     issues = jsl_cwp.errors(jsl_cwp.check_record(
         clean, valid_from=_db(permit.validFrom), valid_to=parse_dt(data.get("originalValidTo")) or _db(permit.validTo),
         location=permit.specificLocation or permit.location, work_description=permit.scopeOfWork,
-        require_unit=await unit_required(db, getattr(permit, "plantId", None))))
+        require_unit=await unit_required(db, getattr(permit, "plantId", None)), version=rec.formatVersion))
     if not issues:
         return None
     return "The JSL work permit is not complete:\n• " + "\n• ".join(i.message for i in issues[:8])
@@ -940,7 +984,7 @@ async def completion_blocker(db: AsyncSession, permit: Permit, items: dict[str, 
     if rec is None or rec.formatCode != jsl_cwp.FORMAT_CODE:
         return None
     has_loto = bool(((rec.data or {}).get("loto") or {}).get("rows"))
-    return jsl_cwp.closure_blocker(items, outcome=outcome, has_loto=has_loto)
+    return jsl_cwp.closure_blocker(items, outcome=outcome, has_loto=has_loto, version=rec.formatVersion)
 
 
 async def save_closure_items(db: AsyncSession, permit: Permit, items: dict[str, Any] | None) -> None:

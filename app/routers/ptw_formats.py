@@ -196,6 +196,8 @@ async def scan_jsl_permit(
     if not front.get("isPermit"):
         return {"ok": False, "reason": "not_a_permit",
                 "message": "This does not look like the JSL Common Work Permit. Check the photo and try again."}
+    if front.get("draftForm"):  # checks 11-13 and the back side mean other things on the draft
+        return {"ok": False, "reason": "draft_form", "message": jsl_scan.DRAFT_FORM_MESSAGE}
     back = jsl_scan.normalise_back(back_raw)
     review = jsl_scan.build_review(front, back, masters, today=today)
     return {
@@ -229,7 +231,8 @@ async def get_permit_form(
         return {"format": None}
     module = get_format(row.formatCode)
     view = await fmt.record_view(db, permit, row)
-    return {**view, "definition": await fmt.plant_definition(db, permit.plantId) if module else None}
+    # In the wording of the paper the permit was made on (a draft-form permit keeps the draft's lines).
+    return {**view, "definition": await fmt.plant_definition(db, permit.plantId, row.formatVersion) if module else None}
 
 
 # ── close a paper permit from the closed paper ─────────────────────────────

@@ -247,13 +247,25 @@ ADVISOR_SYSTEM = (
     "sections 4, 5 and 8.\n"
     "4. If the question names a chemical that is not in the register facts, say it is not in the plant register.\n"
     "5. Be concise and practical: short paragraphs or bullet lines, no more than about 250 words.\n"
+    "6. If a REGISTER OVERVIEW is given instead of register facts, the question named no chemical: it is about the "
+    "register as a whole (e.g. which chemicals have no SDS (sds MISSING) or an expired or soon-due one, are over "
+    "their maximum quantity, lack secondary containment or ventilation). Answer from the overview rows, name every "
+    "matching chemical with its storage, and put their ids in usedRecordIds. If none match, say so plainly. Rule 4 "
+    "does not apply to an overview.\n"
     "Reply with JSON only: {\"answer\": string, \"usedRecordIds\": [ids of register facts you relied on], "
     "\"generalGuidance\": boolean (true if any part is not from the register), \"followUps\": [up to 3 short follow-up questions]}"
 )
 
 
-def build_advisor_prompt(question: str, facts: list[dict[str, Any]], compat: dict[str, Any] | None, plant_name: str | None) -> str:
+def build_advisor_prompt(
+    question: str, facts: list[dict[str, Any]], compat: dict[str, Any] | None, plant_name: str | None,
+    overview: list[dict[str, Any]] | None = None,
+) -> str:
     import json
+
+    if overview is not None:
+        return json.dumps({"plant": plant_name, "question": question.strip()[:1500], "registerOverview": overview},
+                          default=str, ensure_ascii=False)
 
     compact_compat = None
     if compat and compat.get("pairs"):
@@ -276,6 +288,62 @@ def _fmt_qty(f: dict[str, Any]) -> str | None:
     if f.get("maxAllowableQty"):
         q += f" (max {f['maxAllowableQty']:g} {f.get('unit') or ''})".rstrip()
     return q
+
+
+MAX_OVERVIEW = 150
+
+
+def overview_row(r: dict[str, Any]) -> dict[str, Any]:
+    """One register row, compact, for a register-wide question (no chemical named)."""
+    return {
+        "id": r["id"], "name": r.get("chemicalName"), "cas": r.get("casNumber"), "plant": r.get("plantName"),
+        "storage": r.get("storage") or storage_label(r.get("storageBuilding"), r.get("storageRoom")),
+        "qty": r.get("quantityStored"), "max": r.get("maxAllowableQty"), "unit": r.get("unit"),
+        "overMax": bool(r.get("overMax")), "signalWord": r.get("ghsSignalWord"), "hazardGroups": r.get("hazardGroups") or [],
+        "sds": r.get("sdsStatus"), "secondaryContainment": bool(r.get("secondaryContainmentPresent")),
+        "ventilation": bool(r.get("ventilationAvailable")),
+    }
+
+
+_SDS_Q = re.compile(r"\bm?sds\b|safety data sheet", re.I)
+
+
+def _overview_line(r: dict[str, Any], note: str = "") -> str:
+    cas = f" (CAS {r['cas']})" if r.get("cas") else ""
+    where = f", {r['storage']}" if r.get("storage") else ""
+    return f"- {r['name']}{cas}{where}{note}"
+
+
+def _overview_list(title: str, hits: list[dict[str, Any]], total: int, notes: dict[str, str] | None = None) -> tuple[str, list[str]]:
+    if not hits:
+        return f"{title}: none. All {total} chemicals in the register are clear on this.", []
+    lines = [f"{title} ({len(hits)} of {total}):"] + [_overview_line(r, (notes or {}).get(r["id"], "")) for r in hits]
+    return "\n".join(lines), [r["id"] for r in hits]
+
+
+def overview_answer(question: str, rows: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    """Rule-based answer to a register-wide question: (answer, ids it names)."""
+    q = (question or "").lower()
+    n = len(rows)
+    if not rows:
+        return "The plant chemical register has no chemicals yet.", []
+    if _SDS_Q.search(q):
+        if re.search(r"expir|out of date|overdue|review|due", q):
+            hits = [r for r in rows if r["sds"] in ("EXPIRED", "DUE_SOON")]
+            notes = {r["id"]: ": expired" if r["sds"] == "EXPIRED" else ": review due soon" for r in hits}
+            return _overview_list("Chemicals whose SDS has expired or is due for review", hits, n, notes)
+        return _overview_list("Chemicals with no SDS on file", [r for r in rows if r["sds"] == "MISSING"], n)
+    if re.search(r"containment|bund|dyke|dike", q):
+        return _overview_list("Chemicals with no secondary containment recorded", [r for r in rows if not r["secondaryContainment"]], n)
+    if re.search(r"ventilat", q):
+        return _overview_list("Chemicals with no ventilation recorded", [r for r in rows if not r["ventilation"]], n)
+    if re.search(r"over|exceed|above|more than", q) and re.search(r"quantit|stock|limit|max|stored|allow", q):
+        hits = [r for r in rows if r["overMax"]]
+        notes = {r["id"]: f": {r['qty']:g} stored, max {r['max']:g} {r.get('unit') or ''}".rstrip() for r in hits}
+        return _overview_list("Chemicals stored above their maximum allowable quantity", hits, n, notes)
+    return (f"Your question does not name a chemical. The register holds {n} chemicals: name one (or its CAS "
+            "number), pick it from the register, or ask which chemicals have no SDS, an expired SDS, no secondary "
+            "containment, or are over their maximum quantity."), []
 
 
 def fallback_answer(question: str, facts: list[dict[str, Any]], compat: dict[str, Any] | None) -> str:
@@ -329,6 +397,7 @@ def fallback_answer(question: str, facts: list[dict[str, Any]], compat: dict[str
 def shape_advisor_response(
     *, question: str, facts: list[dict[str, Any]], compat: dict[str, Any] | None,
     ai: dict[str, Any] | None, ai_configured: bool, unmatched: list[str] | None = None,
+    overview: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Final advisor payload. Grounding guard: citations only ever name records
     that were in `facts`; an unusable AI reply falls back to the rule-based answer."""
@@ -350,13 +419,18 @@ def shape_advisor_response(
         general = bool(ai.get("generalGuidance"))
         follow_ups = [s.strip() for s in (ai.get("followUps") or []) if isinstance(s, str) and s.strip()][:3]
     ai_used = answer is not None
-    if not ai_used:
+    if overview is not None:
+        # Register-wide question: cite only the records the answer names.
+        if not ai_used:
+            answer, used = overview_answer(question, overview)
+    elif not ai_used:
         answer = fallback_answer(question, facts, compat)
         used = [f["id"] for f in facts]
     elif not used:
         # The model answered without naming records; it was given only these facts.
         used = [f["id"] for f in facts]
     by_id = {f["id"]: f for f in facts}
+    used = [rid for rid in used if rid in by_id]
     citations = [
         {"id": rid, "chemicalName": by_id[rid]["chemicalName"], "casNumber": by_id[rid].get("casNumber"),
          "storage": by_id[rid].get("storage"), "facilityName": by_id[rid].get("facilityName"),

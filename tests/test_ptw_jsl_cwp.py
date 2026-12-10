@@ -25,7 +25,7 @@ def _record(work_types: list[str], **over) -> dict:
     checks["S1"]["detail"] = "HIRA/HRD/112"
     checks["S7"]["detail"] = "Helmet, shoes, goggles, gloves"
     raw = {
-        "workTypes": work_types, "unit": "HRD", "shift": "A",
+        "workTypes": work_types, "unit": "HRD", "shift": "A", "department": "Maintenance",
         "safetyChecks": checks,
         "loto": {"sheetAttached": "NO", "rows": []},
         "gasLog": [], "persons": [{"name": "Ramesh Kumar", "htFit": True}, {"name": "Suresh", "htFit": True}],
@@ -42,7 +42,8 @@ def _record(work_types: list[str], **over) -> dict:
 def _check(rec: dict, hours: float = 8, **kw) -> list[jsl_cwp.Issue]:
     return jsl_cwp.check_record(rec, valid_from=T0, valid_to=T0 + timedelta(hours=hours),
                                 location=kw.get("location", "HRD Bay 3, Mill stand"),
-                                work_description=kw.get("work_description", "Replace worn roller bearing on stand 2"))
+                                work_description=kw.get("work_description", "Replace worn roller bearing on stand 2"),
+                                version=kw.get("version"))
 
 
 def _msgs(issues) -> list[str]:
@@ -163,21 +164,89 @@ def test_safety_check_rules():
     rec = _record(["COLD_WORK"])
     rec["safetyChecks"]["S4"]["answer"] = "NO"
     rec["safetyChecks"]["S1"]["detail"] = None
-    rec["safetyChecks"]["S13"]["answer"] = "NA"
+    rec["safetyChecks"]["S12"]["answer"] = "NA"   # the back-side line (final form)
     msgs = _msgs(_check(rec))
     assert any("Safety check 4 is No" in m for m in msgs)
-    assert any("Safety check 1: fill in 'HIRA/JSA Doc. No.'" in m for m in msgs)
-    assert any("Safety check 13 cannot be NA" in m for m in msgs)
+    assert any("Safety check 1: fill in 'HIRA/JSA Document No.'" in m for m in msgs)
+    assert any("Safety check 12 cannot be NA" in m for m in msgs)
 
 
-def test_s11_no_is_allowed_with_a_specification_and_warns():
+def test_final_form_has_no_no_answer_exception():
+    """The draft's line 11 ("If no, please specify") is gone: a No on any line stops the permit."""
+    rec = _record(["COLD_WORK"])
+    rec["safetyChecks"]["S11"] = {"answer": "NO", "detail": "Not needed"}
+    assert any("Safety check 11 is No" in m for m in _msgs(_check(rec)))
+
+
+def test_s11_no_is_allowed_with_a_specification_and_warns_on_the_draft():
     rec = _record(["COLD_WORK"])
     rec["safetyChecks"]["S11"] = {"answer": "NO", "detail": None}
-    assert any("Safety check 11: fill in" in m for m in _msgs(_check(rec)))
+    assert any("Safety check 11: fill in" in m for m in _msgs(_check(rec, version=1)))
     rec["safetyChecks"]["S11"]["detail"] = "Factory licence renewal pending"
-    issues = _check(rec)
+    issues = _check(rec, version=1)
     assert _msgs(issues) == []
     assert any(i.severity == "warning" and "Safety check 11" in i.message for i in issues)
+
+
+def test_gas_line_follows_the_paper_version():
+    """Gas test is line 11 on the final form and line 12 on the draft."""
+    rec = _record(["HOT_WORK"])
+    rec["safetyChecks"]["S11"]["answer"] = "NA"
+    assert any("Safety check 11 must be Yes: this type of work needs a gas test" in m for m in _msgs(_check(rec)))
+    rec = _record(["HOT_WORK"])
+    rec["safetyChecks"]["S12"]["answer"] = "NA"
+    msgs = _msgs(_check(rec, version=1))
+    assert any("Safety check 12 must be Yes: this type of work needs a gas test" in m for m in msgs)
+    # On the final form line 12 is the back side, which can never be NA.
+    assert any("Safety check 12 cannot be NA" in m for m in _msgs(_check(rec)))
+
+
+def test_loto_line_13_on_the_final_form():
+    rec = _record(["ELECTRICAL_SHUTDOWN"])
+    rec["safetyChecks"]["S13"]["answer"] = "NA"
+    assert any("Safety check 13 must be Yes: Electrical Shutdown needs the energy sources" in m
+               for m in _msgs(_check(rec)))
+    rec = _record(["COLD_WORK"], loto={"rows": [{"control": "Pump P-2 MCC", "lockNo": "L-1", "tagged": "Y"}]})
+    rec["safetyChecks"]["S13"]["answer"] = "NA"
+    assert any("Safety check 13 cannot be NA: isolations are listed" in m for m in _msgs(_check(rec)))
+    # Yes with nothing listed and no LOTO sheet: a prompt, not a refusal.
+    issues = _check(_record(["COLD_WORK"]))
+    assert _msgs(issues) == []
+    assert any(i.severity == "warning" and "Safety check 13 says energy sources are isolated" in i.message for i in issues)
+    rec = _record(["COLD_WORK"], loto={"sheetAttached": "YES", "rows": []})
+    assert not any("Safety check 13" in i.message for i in _check(rec))
+    # The draft's line 13 is the back side: no LOTO rule there.
+    assert not any("energy sources" in i.message for i in _check(_record(["COLD_WORK"]), version=1))
+
+
+def test_department_and_general_shift_on_the_final_form():
+    rec = _record(["COLD_WORK"], department=None, shift="General")
+    assert rec["shift"] == "GENERAL"
+    msgs = _msgs(_check(rec))
+    assert msgs == ["Write the department."]
+    # The draft had no department line and no General shift.
+    v1 = jsl_cwp.clean_record({**rec, "shift": "General"}, version=1)
+    assert v1["shift"] is None
+    assert "Tick the shift (A, B or C)." in _msgs(_check(v1, version=1))
+    assert "Write the department." not in _msgs(_check(v1, version=1))
+    assert "Tick the shift (General, A, B or C)." in _msgs(_check(jsl_cwp.clean_record({**rec, "shift": None})))
+
+
+@pytest.mark.parametrize("raw,want", [("A", "A"), ("b", "B"), ("Shift C", "C"), ("General", "GENERAL"), ("gen", "GENERAL"),
+                                      ("G", "GENERAL"), ("GENERAL", "GENERAL"), ("D", None), ("", None), (None, None)])
+def test_clean_shift(raw, want):
+    assert jsl_cwp.clean_shift(raw) == want
+
+
+def test_new_lines_are_kept():
+    rec = jsl_cwp.clean_record({"workTypes": ["COLD_WORK"], "department": "  Maintenance  ",
+                                "contractorAgency": "ABC  Engineering", "allBlocksCompleted": True,
+                                "persons": [{"name": "Ram", "signed": True}, {"name": "Shyam"}]})
+    assert rec["department"] == "Maintenance" and rec["contractorAgency"] == "ABC Engineering"
+    assert rec["allBlocksCompleted"] is True
+    assert rec["persons"] == [{"name": "Ram", "userId": None, "htFit": False, "signed": True},
+                              {"name": "Shyam", "userId": None, "htFit": False}]
+    assert jsl_cwp.clean_record({"allBlocksCompleted": "yes"})["allBlocksCompleted"] is None
 
 
 def test_hot_work_needs_gas_test_with_zero_lel():
@@ -215,23 +284,38 @@ def test_height_needs_ht_fit_and_s10_yes():
     rec = _record(["WORK_AT_HEIGHT"], persons=[{"name": "Ramesh", "htFit": False}])
     rec["safetyChecks"]["S10"]["answer"] = "NA"
     msgs = _msgs(_check(rec))
-    assert any("confirm Ht fit for Ramesh" in m for m in msgs)
+    assert any("confirm height fitness for Ramesh" in m for m in msgs)
+    assert any("confirm Ht fit for Ramesh" in m for m in _msgs(_check(rec, version=1)))
     assert any("Safety check 10 must be Yes" in m for m in msgs)
 
 
 def test_back_side_every_applicable_block_and_critical_na_needs_reason():
     rec = _record(["HOT_WORK"])
-    del rec["backSide"]["B"]["B8"]
+    del rec["backSide"]["B"]["B9"]
     rec["backSide"]["B"]["B3"] = {"answer": "NA", "remark": None}  # ★
     rec["backSide"]["B"]["B7"] = {"answer": "NA", "remark": None}  # not ★: no reason needed
     msgs = _msgs(_check(rec))
-    assert any("(B) HOT WORK: tick Done or NA for B8" in m for m in msgs)
+    assert any("(B) HOT WORK: tick Done or NA for B9" in m for m in msgs)
     assert any("B3 is critical" in m for m in msgs)
     assert not any("B7" in m for m in msgs)
-    assert any("Safety check 13 says the back side is complete" in m for m in msgs)
+    assert any("Safety check 12 says the back side is complete" in m for m in msgs)
     rec["backSide"]["B"]["B3"]["remark"] = "No combustibles in the bay"
-    rec["backSide"]["B"]["B8"] = {"answer": "DONE", "remark": None}
+    rec["backSide"]["B"]["B9"] = {"answer": "DONE", "remark": None}
     assert _msgs(_check(rec)) == []
+
+
+def test_a_draft_record_is_checked_against_the_drafts_back_side():
+    """A permit made on the draft has 8 hot-work lines; it is not asked for the final form's B9."""
+    rec = jsl_cwp.clean_record({**_record(["HOT_WORK"]), "backSide": {"A": _answers_v1("A"), "B": _answers_v1("B")}},
+                               version=1)
+    assert set(rec["backSide"]["B"]) == {f"B{i}" for i in range(1, 9)}
+    assert _msgs(_check(rec, version=1)) == []
+    assert any("tick Done or NA for B9" in m for m in _msgs(_check(rec)))
+
+
+def _answers_v1(block: str) -> dict:
+    items = next(b for b in jsl_cwp.BLOCKS_V1 if b["code"] == block)["items"]
+    return {i["code"]: {"answer": "DONE", "remark": None} for i in items}
 
 
 def test_excavation_gas_test_is_only_prompted():
@@ -386,7 +470,8 @@ def test_normalise_front():
     assert f["workTypes"] == ["HOT_WORK", "WORK_AT_HEIGHT"]
     assert f["safetyChecks"]["S1"]["answer"] == "YES"
     assert f["gas"][0]["o2"] == 20.9
-    assert f["declaration"]["issuer"] == {"name": "B. Singh", "signed": True, "at": "2026-12-03T08:50"}
+    assert f["declaration"]["issuer"] == {"name": "B. Singh", "signed": True, "at": "2026-12-03T08:50", "department": None}
+    assert f["draftForm"] is False and f["shift"] == "A"
     assert f["closureItems"]["JOB_COMPLETED"] is True and f["closureItems"]["TOOLS_REMOVED"] is False
     assert jsl_scan.normalise_front({"isPermit": False}) == {"isPermit": False}
 
@@ -422,7 +507,7 @@ def test_build_review():
     assert r["areaId"] == "a1"
     assert r["people"]["receiver"]["userId"] == "u1"
     assert r["people"]["areaIncharge"]["userId"] == "u3"
-    assert r["record"]["persons"] == [{"name": "Ramesh Kumar", "userId": "u4", "htFit": True}]
+    assert r["record"]["persons"] == [{"name": "Ramesh Kumar", "userId": "u4", "htFit": True, "signed": False}]
     assert [g["phase"] for g in r["record"]["gasLog"]] == ["BEFORE_ISSUE", "RETEST"]
     assert r["record"]["gasLog"][0]["at"] == "2026-12-03T08:45"
     # Receiver + issuer signed, area in-charge not: still issued on paper, no approval in the tool.
@@ -678,7 +763,8 @@ async def test_certification_check_accepts_database_times(monkeypatch):
     from app.services.ptw_formats import service as fmt
 
     rec = _record(["HOT_WORK"])
-    row = SimpleNamespace(formatCode=jsl_cwp.FORMAT_CODE, data={**rec, "originalValidTo": "2026-12-03T17:00:00+05:30"})
+    row = SimpleNamespace(formatCode=jsl_cwp.FORMAT_CODE, formatVersion=jsl_cwp.VERSION,
+                          data={**rec, "originalValidTo": "2026-12-03T17:00:00+05:30"})
 
     async def load_record(db, permit_id):
         return row
@@ -836,7 +922,9 @@ def test_paper_closure_check_needs_every_signature_and_tick():
     no_tick = jsl_cwp.paper_closure_check(sigs, _all_items(HOUSEKEEPING=None), has_loto=False)
     assert no_tick["missing"] == ["Housekeeping done"]
     # NA only where the paper allows it: LOTO cannot be NA when isolations were taken.
-    assert jsl_cwp.paper_closure_check(sigs, _all_items(LOTO_REMOVED="NA"), has_loto=True)["missing"] == [
+    assert jsl_cwp.paper_closure_check(sigs, _all_items(LOTO_REMOVED="NA"), has_loto=True)["missing"] == ["LOTO removed"]
+    # A permit made on the draft keeps the draft's wording.
+    assert jsl_cwp.paper_closure_check(sigs, _all_items(LOTO_REMOVED="NA"), has_loto=True, version=1)["missing"] == [
         "LOTO removed / re-energised by authorised person"]
     assert jsl_cwp.paper_closure_check(sigs, _all_items(LOTO_REMOVED="NA"), has_loto=False)["complete"]
     part = jsl_cwp.paper_closure_check(sigs, _all_items(JOB_COMPLETED="NA"), has_loto=False)
@@ -860,7 +948,8 @@ def test_closure_review_counts_signatures_given_in_the_tool():
                                               SimpleNamespace(step=svc.AREA_STEP, approverId="u3", decidedAt=t)],
                                {"u2": "Anil", "u3": "Sunil"})
     assert held["issuer"]["source"] == "DIGITAL" and held["areaIncharge"]["name"] == "Sunil"
-    row = SimpleNamespace(paperSerialNo="0458", data={"signatures": {"receiver": {"at": "2026-12-04T07:40"}}})
+    row = SimpleNamespace(paperSerialNo="0458", formatVersion=1,
+                          data={"signatures": {"receiver": {"at": "2026-12-04T07:40"}}})
     review = {"paperSerialNo": "0458", "closure": {"items": _all_items()}, "signatures": {
         "receiver": {"signed": True}, "issuer": {"signed": False}, "areaIncharge": {"signed": False},
         "closureReceiver": {"signed": True}, "closureIssuer": {"signed": True}, "closureAreaIncharge": {"signed": True}}}
@@ -873,7 +962,7 @@ def test_closure_review_merges_the_permit_and_checks_the_paper_number():
     from types import SimpleNamespace
 
     from app.services.ptw_formats import service as svc
-    row = SimpleNamespace(paperSerialNo="0461", data={
+    row = SimpleNamespace(paperSerialNo="0461", formatVersion=1, data={
         "loto": {"rows": [{"control": "x"}]},
         "signatures": {"receiver": {"at": "2026-12-04T07:40", "writtenName": "Rakesh"},
                        "issuer": {"at": "2026-12-04T07:55"}, "areaIncharge": {"at": "2026-12-04T08:00"}}})
@@ -965,3 +1054,111 @@ async def test_import_refuses_a_paper_without_its_serial(monkeypatch):
             await fmt.import_paper(NoWrites(), None, body)
         assert e.value.status_code == 422 and "serial no." in e.value.detail["message"], serial
 
+
+
+# ── the final form (version 2, client 2026-12-09) against the draft (version 1) ──────────────
+def test_final_form_back_side_as_printed():
+    """Line counts and ★ lines of every block, as on the client's final form."""
+    want = {"A": (11, []), "B": (9, [1, 2, 3, 4, 5, 6]), "C": (12, [1, 2, 3, 7, 8]), "D": (9, [1, 2, 3, 4, 5]),
+            "E": (14, list(range(1, 10))), "F": (10, [1, 2, 3, 4, 5]), "G": (9, [1, 2, 3, 4, 5]),
+            "H": (5, [4]), "I": (5, [1])}
+    for b in jsl_cwp.BLOCKS:
+        n, stars = want[b["code"]]
+        assert len(b["items"]) == n, b["code"]
+        assert [int(i["code"][1:]) for i in b["items"] if i["critical"]] == stars, b["code"]
+        assert not any(i["validate"] for i in b["items"])  # no "JSL to validate" lines on the final form
+    assert [len(b["items"]) for b in jsl_cwp.BLOCKS_V1] == [11, 8, 9, 8, 10, 8, 8, 4, 4]
+    # Every draft line code still exists on the final form (so a draft record never loses a line).
+    for old, new in zip(jsl_cwp.BLOCKS_V1, jsl_cwp.BLOCKS):
+        assert {i["code"] for i in old["items"]} <= {i["code"] for i in new["items"]}
+
+
+def test_definition_per_version():
+    d2 = jsl_cwp.definition("JSL-HSR", "x")
+    assert d2["version"] == 2 and d2["header"]["title"] == "COMMON WORK PERMIT (Ref.- IS 17893:2023)"
+    assert d2["header"]["copies"] == "Copies: Original – Field Copy, Duplicate – Book Copy"
+    assert d2["shifts"] == ["GENERAL", "A", "B", "C"] and d2["shiftLabels"]["GENERAL"] == "General"
+    assert d2["hasDepartment"] and d2["hasContractor"] and d2["signatoryDepartments"]
+    assert len(d2["handoverRules"]) == 6 and len(d2["importantNotes"]) == 2
+    assert "Radiation Safety Officer" in d2["importantNotes"][0]
+    assert d2["safetyChecks"][12]["text"].startswith("All applicable energy sources")
+    assert d2["declaration"].startswith("I hereby confirm that I have read and understood this Work Permit")
+    assert d2["lotoConfirmation"].startswith("I hereby confirm that the identified energy sources")
+    assert "[JSL to validate]" not in d2["gasLimitsNote"]
+    assert [c["text"] for c in d2["closureItems"]][-2:] == ["LOTO removed", "Final inspection done"]
+    d1 = jsl_cwp.definition("JSL-HSR", "x", version=1)
+    assert d1["version"] == 1 and d1["header"]["title"] == "COMMON WORK PERMIT (As per IS 17893:2023)"
+    assert d1["shifts"] == ["A", "B", "C"] and not d1["hasDepartment"] and d1["handoverRules"] == []
+    assert d1["safetyChecks"][10]["text"].startswith("Have all legal & other requirements")
+    assert len(d1["blocks"][1]["items"]) == 8
+    nw = jsl_cwp.definition("NW", "Meridian North Works", version=1)
+    assert nw["header"]["organisation"] == "Meridian North Works" and nw["header"]["title"] == d1["header"]["title"]
+    assert jsl_cwp.definition(version=99)["version"] == 2  # unknown → the current paper
+    json.dumps(d1, ensure_ascii=False)
+    json.dumps(d2, ensure_ascii=False)
+
+
+def test_check_roles_by_version():
+    assert jsl_cwp.check_code(jsl_cwp.SAFETY_CHECKS, "GAS") == "S11"
+    assert jsl_cwp.check_code(jsl_cwp.SAFETY_CHECKS, "BACK_SIDE") == "S12"
+    assert jsl_cwp.check_code(jsl_cwp.SAFETY_CHECKS, "LOTO") == "S13"
+    assert jsl_cwp.check_code(jsl_cwp.SAFETY_CHECKS_V1, "GAS") == "S12"
+    assert jsl_cwp.check_code(jsl_cwp.SAFETY_CHECKS_V1, "BACK_SIDE") == "S13"
+    assert jsl_cwp.check_code(jsl_cwp.SAFETY_CHECKS_V1, "LOTO") is None
+
+
+@pytest.mark.parametrize("printed,draft", [
+    ("All applicable energy sources have been identified, isolated", False),
+    ("Checklist on the BACK side completed for every", True),
+    ("Check list on the back side completed", True),
+    ("", False), (None, False)])
+def test_draft_layout(printed, draft):
+    assert jsl_scan.draft_layout(printed) is draft
+
+
+def test_scanner_prompts_name_the_final_forms_lines():
+    assert "All applicable energy sources have been identified" in jsl_scan.FRONT_SYSTEM
+    assert "legal & other requirements" not in jsl_scan.FRONT_SYSTEM
+    assert "GENERAL|A|B|C" in jsl_scan.FRONT_SYSTEM and "Contractor / Agency" in jsl_scan.FRONT_SYSTEM
+    assert "printedCheck13" in jsl_scan.FRONT_SYSTEM
+    # the LOTO sheet tick printed under line 13 is not line 13's answer (misread on a test paper, 09/12/2026)
+    assert "never line 13's answer" in jsl_scan.FRONT_SYSTEM
+    assert "E14=Electrical equipment checked" in jsl_scan.BACK_SYSTEM and "B9=Fire detectors" in jsl_scan.BACK_SYSTEM
+
+
+def test_build_review_reads_the_final_forms_new_lines():
+    raw = _front_raw(shift={"v": "General", "c": 0.9}, department={"v": "Maintenance", "c": 0.9},
+                     contractor={"v": "Shree Ram Engg Works", "c": 0.8},
+                     printedCheck13="All applicable energy sources have been identified, isolated and locked")
+    raw["declaration"]["issuer"]["department"] = "Utilities"
+    raw["persons"] = [{"name": "Ramesh Kumar", "signed": True, "htFit": True, "c": 0.9}]
+    raw["handover"] = [{"date": "03/12/2026", "timeFrom": "17:00", "timeTo": "19:00", "receiverName": "Anil Sharma",
+                        "receiverSigned": True, "issuerName": "B. Singh", "issuerSigned": False}]
+    front = jsl_scan.normalise_front(raw)
+    assert front["draftForm"] is False and front["shift"] == "GENERAL"
+    back = jsl_scan.normalise_back({"isBackSide": True, "answers": {"A1": "D"}, "allBlocksCompleted": True,
+                                    "verified": {"receiver": {"name": "Anil Sharma", "signed": True},
+                                                 "gasTester": {"name": "Gas Tester", "signed": True}}})
+    m = _masters()
+    m.departments = [("d1", "Maintenance"), ("d2", "Utilities")]
+    m.contractors = [("c1", "Shree Ram Engineering Works Pvt Ltd")]
+    r = jsl_scan.build_review(front, back, m)
+    assert r["record"]["shift"] == "GENERAL"
+    assert r["record"]["department"] == "Maintenance" and r["departmentId"] == "d1"
+    # Not close enough to a registered contractor: kept as written, not linked.
+    assert r["record"]["contractorAgency"] == "Shree Ram Engg Works" and r["contractorCompanyId"] is None
+    assert r["fields"]["contractor"]["linkedId"] is None and "Kept as written" in r["fields"]["contractor"]["note"]
+    assert r["signatures"]["issuer"]["department"] == "Utilities"
+    assert r["record"]["persons"][0]["signed"] is True
+    assert r["handover"][0]["receiverSigned"] is True and r["handover"][0]["issuerSigned"] is False
+    assert r["record"]["allBlocksCompleted"] is True
+    assert r["signatures"]["checklistReceiver"] == {"signed": True, "at": None, "writtenName": "Anil Sharma"}
+    assert r["signatures"]["checklistGasTester"]["signed"] is True
+    assert r["signatures"]["checklistIssuer"]["signed"] is False
+    rec = jsl_cwp.clean_record(r["record"])
+    assert rec["department"] == "Maintenance" and rec["persons"][0]["signed"] is True and rec["allBlocksCompleted"]
+
+
+def test_build_review_without_a_back_side_leaves_the_completed_tick_unknown():
+    r = jsl_scan.build_review(jsl_scan.normalise_front(_front_raw()), jsl_scan.normalise_back({}), _masters())
+    assert r["record"]["allBlocksCompleted"] is None

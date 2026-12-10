@@ -353,3 +353,29 @@ def test_sanction_approval_needs_a_second_person():
                                    svc.SANCTION_REASONS, svc.EVAL_TYPES])
 def test_vocabularies_have_no_duplicates(vocab):
     assert len(vocab) == len(set(vocab))
+
+
+def test_new_worker_fills_the_tables_not_null_columns():
+    """ContractorWorker has tenantId / emergency contact / yearsExperience NOT
+    NULL in the database; an unset column with no ORM default went out as NULL
+    and registering a worker failed with a 500."""
+    from app.models.epc import ContractorWorker
+
+    cols = ContractorWorker.__table__.c
+    assert cols.tenantId.default.arg == "default"
+    assert cols.emergencyContactName.default.arg == ""
+    assert cols.emergencyContactPhone.default.arg == ""
+    assert cols.yearsExperience.default.arg == 0
+
+
+def test_register_worker_needs_trade_and_mobile():
+    from pydantic import ValidationError
+
+    from app.routers.csm import WorkerIn
+
+    ok = WorkerIn(fullName="Ram Kumar", primaryTrade="Fitter", mobileNumber="98765 43210")
+    assert ok.mobileNumber == "98765 43210"
+    for bad in ({"fullName": "Ram Kumar"}, {"fullName": "Ram Kumar", "primaryTrade": "Fitter", "mobileNumber": "abc"},
+                {"fullName": "Ram Kumar", "primaryTrade": "", "mobileNumber": "9876543210"}):
+        with pytest.raises(ValidationError):
+            WorkerIn(**bad)

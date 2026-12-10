@@ -220,3 +220,13 @@ def test_ddl_seed_matches_python_default_template():
 def test_vocabularies_have_no_duplicates():
     for v in (svc.TRIGGERS, svc.STATUSES, svc.RESPONSES, svc.DISCIPLINES, svc.DECISIONS):
         assert len(v) == len(set(v))
+
+
+def test_api_times_carry_their_utc_offset():
+    """Zone-less columns hold UTC: a naive value read back must go out with
+    +00:00, or the browser shows it 5 h 30 min early in IST."""
+    from app.routers.pssr import _iso
+
+    assert _iso(datetime(2026, 11, 24, 11, 56)) == "2026-11-24T11:56:00+00:00"
+    assert _iso(datetime(2026, 11, 24, 11, 56, tzinfo=timezone.utc)) == "2026-11-24T11:56:00+00:00"
+    assert _iso(None) is None

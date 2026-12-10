@@ -10,6 +10,8 @@ be gated by an entitlement. It exposes:
   GET  /api/licensing/diagnostics   validation detail + tamper warnings (admin)
   POST /api/licensing/upload        upload/renew a .lic; validates then publishes (admin)
   POST /api/licensing/revalidate    force a re-validation pass (admin)
+  GET  /api/licensing/organisation-modules  org-wide module/screen visibility (Super Admin)
+  PUT  /api/licensing/organisation-modules  hide / show modules and screens for everyone (Super Admin)
 
 Entitlements are READ-ONLY here — they come only from the signed licence. No
 endpoint in this app can grant a module; only uploading a validly-signed
@@ -27,9 +29,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.deps import get_current_user
-from app.licensing import factory_entitlements, keys
+from app.licensing import factory_entitlements, keys, org_entitlements
 from app.licensing.editions import get_edition
-from app.licensing.enforcement import is_module_enabled_for_plant
+from app.licensing.enforcement import is_module_enabled_for_org, is_module_enabled_for_plant
 from app.licensing.registry import CORE_MODULE_CODES, MODULE_REGISTRY
 from app.licensing.state import (
     evaluate_dry_run,
@@ -65,6 +67,48 @@ async def _is_admin(db: AsyncSession, user: User) -> bool:
 async def _require_admin(db: AsyncSession, user: User) -> None:
     if not await _is_admin(db, user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Licence administration requires admin rights")
+
+
+# ── Super Admin (organisation owner) ─────────────────────────────────────────
+# Deliberately NARROWER than _is_admin: an Admin runs the portal, but only the
+# Super Admin decides which modules and screens the whole organisation sees.
+# There is no "ADMIN in role name" fallback here — that would let every *_ADMIN
+# role hide modules from every plant at once.
+SUPER_ADMIN_ROLE_CODE = "SUPER_ADMIN"
+SUPER_ADMIN_PERMISSION = "ORGANISATION.MODULES"
+
+
+async def _is_super_admin(db: AsyncSession, user: User) -> bool:
+    """True for the organisation owner. Three independent paths, any of which
+    suffices, so an RBAC edit or reseed can never orphan the organisation:
+      1. the ORGANISATION.MODULES permission (the canonical grant),
+      2. the SUPER_ADMIN role code on the user or any of their role rows,
+      3. the configured anchor email (SUPER_ADMIN_EMAIL) — break-glass.
+    Mirrors isSuperAdmin() in the Next.js app (src/lib/auth/super-admin.ts)."""
+    if (await can(db, user.id, SUPER_ADMIN_PERMISSION, PermissionContext())).allowed:
+        return True
+    if (user.role or "").upper() == SUPER_ADMIN_ROLE_CODE:
+        return True
+    from app.services.permissions import get_user_role_codes
+
+    if SUPER_ADMIN_ROLE_CODE in await get_user_role_codes(db, user.id):
+        return True
+    anchor = (get_settings().super_admin_email or "").strip().lower()
+    return bool(anchor) and (user.email or "").strip().lower() == anchor
+
+
+async def _require_super_admin(db: AsyncSession, user: User) -> None:
+    if not await _is_super_admin(db, user):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "super_admin_required",
+                "message": (
+                    "Organisation-wide module access is managed by the Super Admin. "
+                    "Please contact your Super Admin to request a change."
+                ),
+            },
+        )
 
 
 # ── view builders ────────────────────────────────────────────────────────────
@@ -103,6 +147,11 @@ def _public_status(state) -> dict[str, Any]:
             "maxFactories": p.limits.max_factories if p else None,
         } if p else {},
         "featureFlags": p.feature_flags if p else {},
+        # Licensed modules the Super Admin has switched off org-wide, so the UI
+        # can say "ask your Super Admin" rather than "not in your edition".
+        "orgDisabledModules": sorted(
+            c for c in org_entitlements.disabled_codes() if c in state.enabled_module_set
+        ),
     }
 
 
@@ -132,6 +181,7 @@ async def licence_status(
     view = _public_status(state)
     is_admin = await _is_admin(db, user)
     view["isAdmin"] = is_admin
+    view["isSuperAdmin"] = await _is_super_admin(db, user)
 
     if is_admin:
         view["usage"] = await _usage_counts(db)
@@ -150,19 +200,30 @@ async def my_modules(
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """The caller's enabled module set — consumed by frontend nav/route gating.
-    When `plantId` is given, returns the EFFECTIVE set for that factory (signed
-    ceiling minus the admin's per-factory restrictions). Returns codes only."""
+    Always excludes modules the Super Admin has switched off org-wide. When
+    `plantId` is given, returns the EFFECTIVE set for that factory (signed
+    ceiling minus org-wide restrictions minus the admin's per-factory
+    restrictions). Returns codes only.
+
+    `orgDisabledModules` lets the route guard tell "the organisation turned it
+    off" (ask your Super Admin) from "the licence never had it"; and
+    `disabledSubModules` lists the individual screens (nav hrefs) the Super
+    Admin has hidden, for the sidebar and route guard."""
     state = get_state()
     ceiling = sorted(state.enabled_module_set)
     if plantId:
         effective = [c for c in ceiling if is_module_enabled_for_plant(c, plantId, state)]
     else:
-        effective = ceiling
+        effective = [c for c in ceiling if is_module_enabled_for_org(c, state)]
     return {
         "status": state.status,
         "isOperational": state.is_operational,
         "plantId": plantId,
         "enabledModules": effective,
+        "orgDisabledModules": sorted(
+            c for c in org_entitlements.disabled_codes() if c in state.enabled_module_set
+        ),
+        "disabledSubModules": sorted(org_entitlements.disabled_nav_hrefs()),
     }
 
 
@@ -296,6 +357,179 @@ async def export_my_data(
             "Foundational records + row-count manifest. For a full per-module "
             "data dump, contact your administrator with this manifest."
         ),
+    }
+
+
+@router.get("/organisation-modules")
+async def organisation_modules(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Organisation-wide module and screen visibility (Super Admin).
+
+    Returns the FULL product-module catalogue, each flagged with whether the
+    signed licence includes it, plus the screens (nav hrefs) currently hidden.
+    The frontend owns the screen tree — it renders the same sections as the
+    sidebar — so only the hidden set is returned for screens.
+
+    Core modules are excluded: identity, RBAC, licensing and the dashboard shell
+    can never be switched off by anyone (TL-14)."""
+    await _require_super_admin(db, user)
+    from app.models.plant import Plant
+
+    state = get_state()
+    catalogue = [MODULE_REGISTRY[c] for c in sorted(MODULE_REGISTRY) if c not in CORE_MODULE_CODES]
+    rows = await org_entitlements.load_all(db)
+    plant_count = (await db.execute(select(func.count()).select_from(Plant))).scalar() or 0
+
+    return {
+        "organisation": {
+            "name": state.payload.customer_name if state.payload else None,
+            "edition": state.payload.edition if state.payload else None,
+            "plantCount": int(plant_count),
+        },
+        "modules": [
+            {
+                "code": m.code,
+                "name": m.name,
+                "group": m.group,
+                # No row → on, inherited from the licence.
+                "enabled": rows.get(m.code, {}).get("enabled", True),
+                # False = outside the signed licence: the setting is stored but
+                # has no effect until a licence including the module is uploaded.
+                "licensed": m.code in state.enabled_module_set,
+                "note": rows.get(m.code, {}).get("note"),
+                "updatedBy": rows.get(m.code, {}).get("updatedBy"),
+                "updatedAt": rows.get(m.code, {}).get("updatedAt"),
+            }
+            for m in catalogue
+        ],
+        "disabledSubModules": sorted(org_entitlements.disabled_nav_hrefs()),
+        "protectedSubModules": sorted(org_entitlements.PROTECTED_NAV_HREFS),
+    }
+
+
+@router.put("/organisation-modules")
+async def update_organisation_modules(
+    payload: dict = Body(...),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Hide or show modules and screens for the whole organisation (Super Admin).
+    Body (either key, or both):
+        { "modules":    { "CAMS": false, "PTW": {"enabled": false, "note": "..."} },
+          "subModules": { "/cams/calendar": false, "/ims/mom": true } }
+
+    Every write is a restriction: the effective check is licence AND org AND
+    factory, so marking something enabled here can never make an unlicensed
+    module reachable. Core modules and the protected screens (the way back in)
+    are rejected outright. A hidden module or screen disappears for every user
+    at every plant immediately; anyone who opens it is told to contact the
+    Super Admin."""
+    await _require_super_admin(db, user)
+    changes = payload.get("modules") or {}
+    sub_changes = payload.get("subModules") or {}
+    if not isinstance(changes, dict) or not isinstance(sub_changes, dict):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "modules / subModules must be objects")
+    if not changes and not sub_changes:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Expected { modules: {code: bool|spec} } and/or { subModules: {href: bool} }",
+        )
+
+    # Screen keys are sidebar hrefs owned by the frontend — validate the shape.
+    bad_href = [h for h in sub_changes if not isinstance(h, str) or not h.startswith("/")]
+    if bad_href:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "bad_submodule_key",
+                "message": "Screen keys must be nav paths starting with '/'.",
+                "keys": bad_href,
+            },
+        )
+    protected = sorted(
+        h for h, v in sub_changes.items()
+        if org_entitlements.normalise_href(h) in org_entitlements.PROTECTED_NAV_HREFS
+        and not (v if isinstance(v, bool) else bool((v or {}).get("enabled", True)))
+    )
+    if protected:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "protected_screen",
+                "message": "These screens are the way back in and can never be hidden.",
+                "keys": protected,
+            },
+        )
+
+    unknown = [c for c in changes if c not in MODULE_REGISTRY]
+    if unknown:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "unknown_module",
+                "message": "Unknown module code — not present in the module registry.",
+                "modules": unknown,
+            },
+        )
+    core = [c for c in changes if c in CORE_MODULE_CODES]
+    if core:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "core_module_immutable",
+                "message": "Core modules are always on and cannot be disabled.",
+                "modules": core,
+            },
+        )
+
+    state = get_state()
+
+    # Accept either a bare bool (on/off) or a spec object {enabled, note}.
+    normalised: dict[str, dict] = {}
+    for code, v in changes.items():
+        if isinstance(v, bool):
+            normalised[code] = {"enabled": v, "note": None}
+            continue
+        if not isinstance(v, dict):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Bad value for {code}")
+        note = v.get("note")
+        if note is not None and not isinstance(note, str):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{code}: note must be text")
+        normalised[code] = {"enabled": bool(v.get("enabled", True)), "note": (note or "").strip() or None}
+
+    for href, v in sub_changes.items():
+        enabled = v if isinstance(v, bool) else bool((v or {}).get("enabled", True))
+        normalised[org_entitlements.nav_key(href)] = {"enabled": enabled, "note": None}
+
+    # get_db commits on return; set_modules refreshes the hot-path cache.
+    await org_entitlements.set_modules(db, normalised, user.id)
+    disabled = sorted(c for c in changes if not normalised[c]["enabled"])
+    sub_off = sorted(h for h in sub_changes if not normalised[org_entitlements.nav_key(h)]["enabled"])
+    hidden_now = len(org_entitlements.disabled_nav_hrefs())
+    inert = sorted(c for c in changes if c not in state.enabled_module_set)
+    message = (
+        f"Saved. {hidden_now} screen(s) are now hidden for everyone in the organisation."
+        if hidden_now
+        else "Saved. Every screen is visible across the organisation."
+    )
+    if disabled:
+        message += f" {len(disabled)} module(s) switched off."
+    if inert:
+        message += (
+            f" {len(inert)} of these modules are not in the current licence, so the setting"
+            " is stored but has no effect until a licence including them is uploaded."
+        )
+    return {
+        "applied": True,
+        "modules": {c: normalised[c]["enabled"] for c in changes},
+        "subModules": {h: normalised[org_entitlements.nav_key(h)]["enabled"] for h in sub_changes},
+        "disabledCount": len(disabled),
+        "disabledSubModuleCount": len(sub_off),
+        "hiddenScreenCount": hidden_now,
+        "notLicensed": inert,
+        "message": message,
     }
 
 

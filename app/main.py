@@ -352,6 +352,12 @@ async def lifespan(_app: FastAPI):
     except Exception as e:  # noqa: BLE001
         log.warning("Factory-entitlement cache load failed: %s", e)
 
+    # Load the Super Admin's organisation-wide module/screen visibility cache.
+    # refresh() swallows its own errors, so a missing table can't stop boot.
+    from app.licensing import org_entitlements
+    await org_entitlements.refresh()
+    org_refresh = asyncio.create_task(org_entitlements.refresh_loop())
+
     recheck = asyncio.create_task(_licence_recheck_loop())
 
     # P2-1 background scheduler (opt-in). Single asyncio supervisor; jobs are
@@ -367,6 +373,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         recheck.cancel()
+        org_refresh.cancel()
         if sched_task is not None:
             sched_stop.set()
             sched_task.cancel()

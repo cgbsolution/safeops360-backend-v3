@@ -181,3 +181,13 @@ def test_vocabularies():
     for v in (fi.EQUIPMENT_TYPES, fi.EQUIPMENT_STATUSES, fi.RESPONSES):
         assert len(v) == len(set(v))
     assert set(fi.DEFAULT_FREQUENCY_DAYS) == set(fi.EQUIPMENT_TYPES)
+
+
+def test_api_times_carry_their_utc_offset():
+    """Inspection completedAt and drill scheduledDate are stored as UTC in
+    zone-less columns: they must leave the API with +00:00."""
+    from app.routers.fire_safety import _iso
+
+    assert _iso(datetime(2026, 11, 27, 5, 56)) == "2026-11-27T05:56:00+00:00"
+    assert _iso(datetime(2026, 11, 30, 12, 14, tzinfo=timezone.utc)) == "2026-11-30T12:14:00+00:00"
+    assert _iso(None) is None

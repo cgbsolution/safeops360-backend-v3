@@ -584,16 +584,32 @@ async def advisor_ask(body: AskIn, user: User = Depends(get_current_user), db: A
              for r in rows]
     matrix = compat.matrix([_chem_obj(r) for r in rows]) if len(rows) >= 2 else None
     plant_name = rows[0]["plantName"] if rows else None
+    # No chemical named or picked ("which chemicals have no SDS?"): a question
+    # about the register as a whole. The AI gets a compact overview of it, and
+    # the facts for citations cover the same rows.
+    overview = None
+    if not rows and not body.chemicalIds:
+        scope = register[: svc.MAX_OVERVIEW]
+        overview = [svc.overview_row(r) for r in scope]
+        facts = [svc.chem_fact(r, r["hazardGroups"], ({**r["sdsDocument"], "sdsStatus": r["sdsStatus"],
+                                                        "reviewDueIso": r["sdsDocument"]["reviewDue"]} if r["sdsDocument"] else None))
+                 for r in scope]
+        if len({r["plantName"] for r in scope}) == 1:
+            plant_name = scope[0]["plantName"]
     configured = ai.is_configured()
     reply = None
     if configured and facts:
         started = time.monotonic()
         reply = await ai.complete_json(
-            system=svc.ADVISOR_SYSTEM, user=svc.build_advisor_prompt(body.question, facts, matrix, plant_name), max_tokens=1200,
+            system=svc.ADVISOR_SYSTEM,
+            user=svc.build_advisor_prompt(body.question, facts, matrix, plant_name, overview=overview),
+            max_tokens=1200,
         )
         # Model / latency stay in the server log, never in the response.
-        log.info("chem advisor: user=%s model=%s chemicals=%d ai_ok=%s latency_ms=%d", user.id,
-                 get_settings().anthropic_model, len(facts), reply is not None, int((time.monotonic() - started) * 1000))
+        log.info("chem advisor: user=%s model=%s chemicals=%d overview=%s ai_ok=%s latency_ms=%d", user.id,
+                 get_settings().anthropic_model, len(facts), overview is not None, reply is not None,
+                 int((time.monotonic() - started) * 1000))
     return svc.shape_advisor_response(
         question=body.question, facts=facts, compat=matrix, ai=reply, ai_configured=configured, unmatched=unmatched,
+        overview=overview,
     )

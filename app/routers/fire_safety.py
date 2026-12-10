@@ -68,7 +68,14 @@ def _now() -> datetime:
 
 
 def _iso(d: datetime | None) -> str | None:
-    return d.isoformat() if d else None
+    """ISO string with its zone. The columns are zone-less timestamps holding
+    UTC, so a naive value read back is UTC: without the offset the browser
+    reads it as local time and shows it 5 h 30 min early in IST."""
+    if d is None:
+        return None
+    if isinstance(d, datetime) and d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.isoformat()
 
 
 async def _require(db: AsyncSession, user: User, perm: str, plant_id: str | None = None) -> None:
@@ -957,9 +964,9 @@ async def list_plans(user: User = Depends(get_current_user), db: AsyncSession = 
     _, plants = await _names(db, [], [p.plantId for p in rows])
     return {"items": [{"id": p.id, "planCode": p.planCode, "title": p.title, "plantId": p.plantId,
                        "plantName": plants.get(p.plantId), "status": p.status,
-                       "lastReviewDate": p.lastReviewDate.isoformat() if p.lastReviewDate else None,
+                       "lastReviewDate": _iso(p.lastReviewDate),
                        "fireTypes": p.fireTypes, "assemblyPointIds": p.assemblyPointIds, "externalContacts": p.externalContacts,
-                       "commandStructure": p.commandStructure, "nextReviewDate": p.nextReviewDate.isoformat() if p.nextReviewDate else None} for p in rows]}
+                       "commandStructure": p.commandStructure, "nextReviewDate": _iso(p.nextReviewDate)} for p in rows]}
 
 
 # ── Drills (FS-07) ───────────────────────────────────────────────────────────
@@ -978,8 +985,8 @@ async def list_drills(user: User = Depends(get_current_user), db: AsyncSession =
     for d in rows:
         out.append({"id": d.id, "drillCode": d.drillCode, "plantId": d.plantId, "drillType": d.drillType,
                     "status": d.status, "outcome": d.outcome,
-                    "scheduledDate": d.scheduledDate.isoformat() if d.scheduledDate else None,
-                    "conductedDate": d.conductedDate.isoformat() if d.conductedDate else None,
+                    "scheduledDate": _iso(d.scheduledDate),
+                    "conductedDate": _iso(d.conductedDate),
                     "evacuationTimeMinutes": d.evacuationTimeMinutes, "evacuationTargetMinutes": d.evacuationTargetMinutes,
                     "unaccountedPersons": d.unaccountedPersons, "isAnnualMandatory": d.isAnnualMandatory})
     return {"items": out, "total": len(out)}
@@ -1018,7 +1025,7 @@ async def schedule_drill(body: DrillScheduleBody, user: User = Depends(get_curre
     db.add(d)
     await db.commit()
     await db.refresh(d)
-    return {"id": d.id, "drillCode": d.drillCode, "status": d.status, "scheduledDate": d.scheduledDate.isoformat()}
+    return {"id": d.id, "drillCode": d.drillCode, "status": d.status, "scheduledDate": _iso(d.scheduledDate)}
 
 
 @router.post("/drills/{did}/cancel")
