@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     supabase_service_role_key: str | None = None
     supabase_incident_bucket: str = "incident-attachments"
 
+    # Azure Blob Storage. When AZURE_STORAGE_ACCOUNT + AZURE_STORAGE_ACCOUNT_KEY are both set, every
+    # file goes to this container instead of Supabase Storage (app/services/storage.py).
+    azure_storage_account: str | None = None
+    azure_storage_account_key: str | None = None
+    azure_storage_container: str = "attachments"
+    # This backend's public https address. With Azure Blob the browser uploads through
+    # PUT {backend_public_url}/api/storage/upload, so the upload link needs it.
+    backend_public_url: str | None = None
+
     cors_origins: str = "http://localhost:3000"
 
     # ── Module Entitlement & Licensing System ──────────────────────────────

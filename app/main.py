@@ -112,6 +112,7 @@ from app.routers import (
     sci,
     scr,
     signals,
+    storage_upload,
     training,
     users,
     vision_admin,
@@ -324,6 +325,9 @@ _ROUTERS = {
     "vision_edge": vision_edge,
     "vision_admin": vision_admin,
     "vision_review": vision_review,
+    # Browser file uploads when storage is Azure Blob (app/services/storage.py). Ungated: the
+    # signed token is the authorisation, minted only by attachment routes behind their own module.
+    "storage_upload": storage_upload,
 }
 
 

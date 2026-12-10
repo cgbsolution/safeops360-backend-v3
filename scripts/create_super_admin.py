@@ -177,7 +177,7 @@ async def run(args: argparse.Namespace) -> int:
         for line in log or ["nothing to change — already set up"]:
             print(f"  - {line}")
         # ASCII only — the Windows console defaults to cp1252.
-        print(f"\nSuper Admin: {email}. Log in and open Organisation > Modules.")
+        print(f"\nSuper Admin: {email}. Log in and open Organisation > Module Visibility.")
         return 0
 
 

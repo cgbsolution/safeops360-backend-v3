@@ -1,16 +1,30 @@
-"""Supabase Storage helper. Direct port of `src/lib/storage/supabase-storage.ts`.
+"""File storage helper: Supabase Storage, or Azure Blob Storage when it is configured.
 
-Uses the supabase-py service-role client. Browser clients never touch this —
-they PUT directly to short-lived signed URLs minted here. Service-role key
-must NEVER be exposed to the browser.
+Supabase (the original provider, a direct port of `src/lib/storage/supabase-storage.ts`) uses the
+supabase-py service-role client. Browser clients never touch this: they PUT directly to short-lived
+signed URLs minted here. Service-role key must NEVER be exposed to the browser.
+
+Azure Blob is used instead when AZURE_STORAGE_ACCOUNT + AZURE_STORAGE_ACCOUNT_KEY are set. Downloads
+are read-only SAS links. Uploads cannot be: a browser PUT to a blob SAS URL also needs the
+`x-ms-blob-type: BlockBlob` header, and the portal's upload code (about 18 call sites) sends only
+Content-Type. So the signed upload URL points at this backend instead
+(PUT /api/storage/upload?token=..., app/routers/storage_upload.py), which checks the signed,
+short-lived token and writes the bytes to the container.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import re
 import secrets
-from typing import Any
+import time
+from datetime import datetime, timedelta, timezone
+from typing import IO, Any
+from urllib.parse import quote
 
 from supabase import Client, create_client
 
@@ -22,8 +36,86 @@ settings = get_settings()
 _client: Client | None = None
 
 
+def _azure_enabled() -> bool:
+    return bool(settings.azure_storage_account and settings.azure_storage_account_key)
+
+
 def is_storage_configured() -> bool:
-    return bool(settings.supabase_url and settings.supabase_service_role_key)
+    return _azure_enabled() or bool(settings.supabase_url and settings.supabase_service_role_key)
+
+
+_azure_container_client: Any = None
+
+
+def _azure_container() -> Any:
+    global _azure_container_client
+    if _azure_container_client is None:
+        from azure.storage.blob import BlobServiceClient
+
+        service = BlobServiceClient(
+            account_url=f"https://{settings.azure_storage_account}.blob.core.windows.net",
+            credential=settings.azure_storage_account_key,
+        )
+        _azure_container_client = service.get_container_client(settings.azure_storage_container)
+    return _azure_container_client
+
+
+# ── Upload tokens (Azure Blob) ──────────────────────────────────────────────
+# The token names one storage path and an expiry, signed with a key derived from JWT_SECRET (a
+# different purpose string, so it can never pass as a login token and vice versa).
+UPLOAD_TOKEN_TTL_SEC = 600
+
+
+def _upload_signing_key() -> bytes:
+    return hashlib.sha256(b"safeops360/storage-upload/v1:" + settings.jwt_secret.encode()).digest()
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def make_upload_token(storage_path: str, ttl_sec: int = UPLOAD_TOKEN_TTL_SEC) -> str:
+    body = _b64(json.dumps({"p": storage_path, "e": int(time.time()) + ttl_sec}, separators=(",", ":")).encode())
+    sig = _b64(hmac.new(_upload_signing_key(), body.encode(), hashlib.sha256).digest())
+    return f"{body}.{sig}"
+
+
+def verify_upload_token(token: str) -> str:
+    """The storage path the token allows, or ValueError when it is forged, malformed or expired."""
+    try:
+        body, sig = token.split(".", 1)
+        expected = _b64(hmac.new(_upload_signing_key(), body.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, expected):
+            raise ValueError("bad signature")
+        claims = json.loads(_unb64(body))
+        path, exp = claims["p"], int(claims["e"])
+    except ValueError:
+        raise
+    except Exception as e:  # noqa: BLE001 — any malformed token is just "not valid"
+        raise ValueError("malformed upload token") from e
+    if not isinstance(path, str) or not path:
+        raise ValueError("malformed upload token")
+    if exp < time.time():
+        raise ValueError("upload token expired")
+    return path
+
+
+def store_signed_upload(storage_path: str, data: IO[bytes] | bytes, content_type: str) -> None:
+    """The write behind PUT /api/storage/upload. Refuses to replace an existing file, as a
+    Supabase signed upload does (FileExistsError)."""
+    from azure.core.exceptions import ResourceExistsError
+    from azure.storage.blob import ContentSettings
+
+    try:
+        _azure_container().upload_blob(
+            storage_path, data, overwrite=False, content_settings=ContentSettings(content_type=content_type)
+        )
+    except ResourceExistsError as e:
+        raise FileExistsError(storage_path) from e
 
 
 def _get_client() -> Client:
@@ -120,6 +212,11 @@ def create_signed_upload_url(storage_path: str) -> dict[str, str]:
     device (app/core/face_blur.py). Routes check first so the user gets a clean 422; this catches a
     route that forgets (it surfaces through the route's own storage-error handler)."""
     require_face_blur(storage_path)
+    if _azure_enabled():
+        base = (settings.backend_public_url or "").rstrip("/")
+        if not base:
+            raise RuntimeError("BACKEND_PUBLIC_URL is not set, so no upload link can be made for Azure Blob.")
+        return {"uploadUrl": f"{base}/api/storage/upload?token={make_upload_token(storage_path)}", "token": ""}
     client = _get_client()
     try:
         res = client.storage.from_(settings.supabase_incident_bucket).create_signed_upload_url(storage_path)
@@ -148,6 +245,8 @@ def create_signed_upload_url(storage_path: str) -> dict[str, str]:
 def create_signed_download_url(
     storage_path: str, expires_in_sec: int = 300, download: str | None = None
 ) -> str:
+    if _azure_enabled():
+        return _azure_download_url(storage_path, expires_in_sec, download)
     client = _get_client()
     options: dict[str, Any] = {}
     if download:
@@ -161,7 +260,39 @@ def create_signed_download_url(
     return url
 
 
+def _azure_download_url(storage_path: str, expires_in_sec: int, download: str | None) -> str:
+    from azure.storage.blob import BlobSasPermissions, generate_blob_sas
+
+    now = datetime.now(timezone.utc)
+    disposition = None
+    if download:
+        ascii_name = re.sub(r'[^A-Za-z0-9._ -]', "_", download)[:150] or "download"
+        disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(download)}"
+    sas = generate_blob_sas(
+        account_name=settings.azure_storage_account,
+        container_name=settings.azure_storage_container,
+        blob_name=storage_path,
+        account_key=settings.azure_storage_account_key,
+        permission=BlobSasPermissions(read=True),
+        start=now - timedelta(minutes=5),  # allow for clock skew between this server and Azure
+        expiry=now + timedelta(seconds=expires_in_sec),
+        content_disposition=disposition,
+    )
+    return (
+        f"https://{settings.azure_storage_account}.blob.core.windows.net/"
+        f"{settings.azure_storage_container}/{quote(storage_path, safe='/')}?{sas}"
+    )
+
+
 def delete_storage_object(storage_path: str) -> None:
+    if _azure_enabled():
+        from azure.core.exceptions import ResourceNotFoundError
+
+        try:
+            _azure_container().delete_blob(storage_path, delete_snapshots="include")
+        except ResourceNotFoundError:
+            pass  # already gone: the same outcome Supabase's remove() reports
+        return
     client = _get_client()
     res = client.storage.from_(settings.supabase_incident_bucket).remove([storage_path])
     if isinstance(res, dict) and res.get("error"):
@@ -170,6 +301,11 @@ def delete_storage_object(storage_path: str) -> None:
 
 def download_object(storage_path: str) -> bytes:
     """Server-side read (transcription pipeline needs the raw audio bytes)."""
+    if _azure_enabled():
+        try:
+            return _azure_container().download_blob(storage_path).readall()
+        except Exception as e:
+            raise RuntimeError(f"Azure Blob download failed for path '{storage_path}': {e}") from e
     client = _get_client()
     try:
         return client.storage.from_(settings.supabase_incident_bucket).download(storage_path)
@@ -186,6 +322,19 @@ def upload_object(storage_path: str, data: bytes, content_type: str, *, face_blu
     DPDP: an image is stored only with a face-blur proof — the request's x-face-blur header, or
     `face_blur=` (SafeOps Vision passes the evidence's blurModelVersion)."""
     require_face_blur(storage_path, content_type, by=face_blur)
+    if _azure_enabled():
+        from azure.storage.blob import ContentSettings
+
+        try:
+            _azure_container().upload_blob(
+                storage_path, data, overwrite=True, content_settings=ContentSettings(content_type=content_type)
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"Azure Blob upload failed for container '{settings.azure_storage_container}', "
+                f"path '{storage_path}': {e}"
+            ) from e
+        return
     client = _get_client()
     try:
         client.storage.from_(settings.supabase_incident_bucket).upload(
