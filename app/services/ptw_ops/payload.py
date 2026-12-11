@@ -55,6 +55,10 @@ DUE_SOON_MIN = 60
 ON_TIME_GRACE = timedelta(minutes=60)
 MAX_LANES = 3
 MAP_STATUSES = RUNNING_STATUSES  # pins: issued / active / suspended (+ expired-open)
+# More undrawn areas than this (JSL-HSR has 226): the automatic map shows only the areas with
+# work (a permit on the map, an impairment in force, or the filtered area). The rest stay in
+# the zone list for site guidance; a drawn layout shows every zone.
+AUTO_LAYOUT_MAX = 40
 
 
 def iso(d: datetime | None) -> str | None:
@@ -112,7 +116,7 @@ def auto_grid(n: int) -> list[list[dict[str, float]]]:
         return []
     cols = min(4, max(1, math.ceil(math.sqrt(n * 2))))
     rows = math.ceil(n / cols)
-    gap = 2.0
+    gap = min(2.0, 20.0 / (rows + 1))  # gaps take at most 20 %, so a zone never gets a negative size
     w = (100 - gap * (cols + 1)) / cols
     h = (100 - gap * (rows + 1)) / rows
     out = []
@@ -245,12 +249,17 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
             by_zone[p.areaId].append(p)
     zones_out, pins = [], []
     ordered = sorted(snap.zones, key=lambda z: (z.sortOrder if z.sortOrder is not None else 9999, z.name))
-    undrawn = [z for z in ordered if not z.polygon]
-    auto = dict(zip([z.id for z in undrawn], auto_grid(len(undrawn)), strict=True)) if undrawn and len(undrawn) == len(ordered) else {}
+    imps_by_zone = {z.id: sorted(i.code for i in snap.impairments if i.areaId == z.id and i.is_in_force(now))
+                    for z in ordered}
+    all_undrawn = bool(ordered) and not any(z.polygon for z in ordered)
+    laid_out = ordered
+    if all_undrawn and len(ordered) > AUTO_LAYOUT_MAX:
+        laid_out = [z for z in ordered if by_zone.get(z.id) or imps_by_zone[z.id] or z.id == area]
+    auto = dict(zip([z.id for z in laid_out], auto_grid(len(laid_out)), strict=True)) if all_undrawn else {}
     for z in ordered:
         polygon = z.polygon or auto.get(z.id) or []
         zp = sorted(by_zone.get(z.id, []), key=lambda p: (p.type, p.number))
-        imp_codes = sorted(i.code for i in snap.impairments if i.areaId == z.id and i.is_in_force(now))
+        imp_codes = imps_by_zone[z.id]
         zones_out.append({
             "id": z.id, "name": z.name, "polygon": polygon, "impairmentCodes": imp_codes,
             "activeCount": sum(1 for p in zp if p.status == "ACTIVE"), "permitCount": len(zp),
@@ -265,7 +274,8 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
     map_out = {
         "layoutImageUrl": snap.layout.imageUrl,
         "hasGeometry": any(z.polygon for z in snap.zones),
-        "autoLayout": bool(auto),
+        "autoLayout": all_undrawn,
+        "hiddenZones": len(ordered) - len(laid_out) if all_undrawn else 0,
         "zones": zones_out,
         "pins": pins,
         "conflicts": [
