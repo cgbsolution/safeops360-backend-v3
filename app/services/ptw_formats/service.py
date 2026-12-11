@@ -484,7 +484,10 @@ SERIAL_REQUIRED = ("Enter the PTW serial no. printed on the paper. It is how the
                    "permit being registered twice.")
 
 
-def duplicate_message(serial: Any, dup: Permit) -> str:
+def duplicate_message(serial: Any, dup: Permit, *, closed_paper: bool = False) -> str:
+    if closed_paper and dup.status in PAPER_CLOSABLE:
+        return (f"Paper permit no. {str(serial).strip()} is already in the system as {dup.number}, still open. "
+                f"Open {dup.number} and close it there with this closed paper.")
     return (f"Paper permit no. {str(serial).strip()} is already digitised as {dup.number}. "
             "Open that permit instead; to digitise it again, cancel that one first.")
 
@@ -513,11 +516,19 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "Receiver, Issuer and Area In-charge must be three different people.")
     sigs_in = body.get("signatures") if isinstance(body.get("signatures"), dict) else {}
-    closed = jsl_cwp.closed_paper_issue(sigs_in)
-    if closed is not None:  # finished on paper: never raised as a new permit (client, 2026-12-08)
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"message": closed.message,
-                                                                   "issues": [closed.as_dict()]})
     stage, stage_notes = jsl_cwp.paper_stage(sigs_in)
+    # Closure already signed or dated on the paper: submitted after the job was closed. It is
+    # recorded with everything on the paper straight as CLOSED (never open) and tagged late
+    # submitted (client, 2026-12-11; was refused from 2026-12-08). Only a closure time later
+    # than now stops it: that is a misread date, not a closure.
+    late = stage == "CLOSED"
+    if late:
+        for key, _label in jsl_cwp.CLOSURE_SIGNATURE_KEYS:
+            when = parse_dt((sigs_in.get(key) or {}).get("at"))
+            if when is not None and when > datetime.now(timezone.utc) + timedelta(minutes=10):
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                    "A closure signature time on the paper is later than now. Check the dates and "
+                                    "times read from the paper.")
     issues = jsl_cwp.check_record(rec, valid_from=vf, valid_to=vt, location=body.get("location"),
                                   work_description=body.get("workDescription"),
                                   require_unit=await unit_required(db, plant_id))
@@ -534,7 +545,7 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
             "message": SERIAL_REQUIRED, "issues": [jsl_cwp.Issue("workType", SERIAL_REQUIRED, blocking=True).as_dict()]})
     dup = await paper_duplicate(db, plant_id, body.get("paperSerialNo"), rec["unit"], vf)
     if dup is not None:
-        raise HTTPException(status.HTTP_409_CONFLICT, duplicate_message(body.get("paperSerialNo"), dup))
+        raise HTTPException(status.HTTP_409_CONFLICT, duplicate_message(body.get("paperSerialNo"), dup, closed_paper=late))
 
     receiver = await db.get(User, receiver_id)
     if receiver is None:
@@ -586,23 +597,34 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
                             | {k: bool(h.get(k)) for k in ("receiverSigned", "issuerSigned")} | {"source": "PAPER"})
 
     warnings = [i.message for i in issues] + stage_notes + opts.warnings
+    by = names.get(user.id) or "a user"
+    now = datetime.now(timezone.utc)
+    if late:
+        # Recorded as the paper is: what the paper misses is noted, not refused.
+        check = jsl_cwp.paper_closure_check(sigs_in, closure_items, has_loto=bool((rec.get("loto") or {}).get("rows")))
+        if not check["complete"]:
+            warnings.append("Recorded as closed although the paper is missing: " + "; ".join(check["missing"]) + ".")
     data = {**rec, "originalValidTo": _iso(vt), "signatures": signatures,
             "closure": {"receiverItems": closure_items} if closure_items else {}, "handover": handover}
+    if late:
+        data["lateSubmitted"] = {"by": user.id, "byName": by, "at": _iso(now)}
     db.add(PermitFormRecord(
         permitId=permit.id, formatCode=jsl_cwp.FORMAT_CODE, formatVersion=jsl_cwp.VERSION, source="PAPER_SCAN",
         paperSerialNo=(body.get("paperSerialNo") or None) and str(body.get("paperSerialNo"))[:60],
         unit=rec["unit"], areaInchargeId=aic_id, data=data, createdById=user.id,
-        scanMeta={"warnings": warnings[:60], "stage": stage, "digitisedBy": user.id,
-                  "digitisedAt": _iso(datetime.now(timezone.utc)),
+        scanMeta={"warnings": warnings[:60], "stage": stage, "digitisedBy": user.id, "lateSubmitted": late,
+                  "digitisedAt": _iso(now),
                   "reader": body.get("scanMeta") if isinstance(body.get("scanMeta"), dict) else None},
     ))
     await db.flush()
     await _add_gas_rows(db, permit, _gas_rows_for_db(rec), user.id)
 
     # ── position the workflow and the permit where the paper is ──
-    by = names.get(user.id) or "a user"
     comment = f"Signed on paper; digitised from the scanned permit by {by}."
-    if not all((sigs_in.get(k) or {}).get("signed") for k in ("receiver", "issuer", "areaIncharge")):
+    if late:
+        comment = (f"Issued, worked and closed on paper; submitted late (after it was closed) and recorded "
+                   f"directly as closed from the scanned closed paper by {by}.")
+    elif not all((sigs_in.get(k) or {}).get("signed") for k in ("receiver", "issuer", "areaIncharge")):
         comment = (f"Recorded as issued on paper (not every declaration signature was on the scan); digitised by {by}. "
                    "The signatures are checked again when it is closed from the paper.")
     record_data = {"type": jsl_cwp.WORKFLOW_RECORD_TYPE, "baseType": permit.type.value, "plantId": permit.plantId,
@@ -616,10 +638,15 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
                                       create_task=False)
     await _apply_paper_state(db, permit, stage, signatures, closure_items, comment, user.id,
                              issuer_id=issuer_id, aic_id=aic_id, receiver_id=receiver_id)
+    if late:
+        await workflow_engine.complete_on_paper(db, module="PTW", record_id=permit.id, actor_id=user.id,
+                                                comment=comment)
+        log.info("ptw late-submitted closed paper %s recorded as %s by %s", body.get("paperSerialNo"),
+                 permit.number, user.id)
     await db.flush()
     await db.refresh(permit)
     return {"id": permit.id, "number": permit.number, "status": permit.status.value, "stage": stage,
-            "stageLabel": jsl_cwp.STAGE_LABEL[stage], "warnings": warnings}
+            "stageLabel": jsl_cwp.STAGE_LABEL[stage], "warnings": warnings, "lateSubmitted": late}
 
 
 async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs: dict[str, Any],
@@ -924,6 +951,7 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
         "scanWarnings": (rec_row.scanMeta or {}).get("warnings") if rec_row.source == "PAPER_SCAN" else None,
         # Paper permits are closed by scanning the closed paper (close_from_paper).
         "closedFromPaper": data.get("closedFromPaper") if rec_row.source == "PAPER_SCAN" else None,
+        "lateSubmitted": data.get("lateSubmitted") if rec_row.source == "PAPER_SCAN" else None,
         "paperClosable": rec_row.source == "PAPER_SCAN" and paper_closable(permit, rec_row) is None,
         "createdAt": _iso(rec_row.createdAt),
     }

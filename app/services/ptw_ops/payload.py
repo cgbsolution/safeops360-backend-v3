@@ -59,6 +59,13 @@ MAP_STATUSES = RUNNING_STATUSES  # pins: issued / active / suspended (+ expired-
 # 4 columns; a bigger plant (JSL-HSR has 226) gets 6 columns and a taller map that scrolls
 # (the payload's autoRows tells the page how tall to draw it). Every area is always shown.
 AUTO_LAYOUT_MAX = 40
+# A plant with that many undrawn areas, all named "Main location / Area" (JSL-HSR: 226 areas
+# in 24 departments), shows its main locations instead: one tile each, a permit pinned in the
+# tile of its area's main location. Permits with no area of the plant (a scanned paper whose
+# location matched none) sit in a "Location not specified" tile.
+MAIN_LOCATIONS_MAX = 30
+NOT_SPECIFIED_ID = "loc:none"
+NOT_SPECIFIED_NAME = "Location not specified"
 
 
 def iso(d: datetime | None) -> str | None:
@@ -109,20 +116,22 @@ def impairment_status(imp: ImpairmentView, now: datetime) -> str:
     return "on_track"
 
 
-def auto_grid_shape(n: int) -> tuple[int, int]:
-    """(columns, rows) of the automatic layout for n zones."""
+def auto_grid_shape(n: int, cols: int | None = None) -> tuple[int, int]:
+    """(columns, rows) of the automatic layout for n zones (cols: a fixed column count)."""
     if n <= 0:
         return 0, 0
-    cols = min(4 if n <= AUTO_LAYOUT_MAX else 6, max(1, math.ceil(math.sqrt(n * 2))))
+    if cols is None:
+        cols = min(4 if n <= AUTO_LAYOUT_MAX else 6, max(1, math.ceil(math.sqrt(n * 2))))
+    cols = max(1, min(cols, n))
     return cols, math.ceil(n / cols)
 
 
-def auto_grid(n: int) -> list[list[dict[str, float]]]:
+def auto_grid(n: int, cols: int | None = None) -> list[list[dict[str, float]]]:
     """Placeholder rectangles for zones nobody has drawn yet, so the map is
     usable from day one. Display only — SIMOPS distance never uses these."""
     if n <= 0:
         return []
-    cols, rows = auto_grid_shape(n)
+    cols, rows = auto_grid_shape(n, cols)
     gap_x = 2.0
     gap_y = min(2.0, 20.0 / (rows + 1))  # gaps take at most 20 %, so a zone never gets a negative height
     w = (100 - gap_x * (cols + 1)) / cols
@@ -134,6 +143,33 @@ def auto_grid(n: int) -> list[list[dict[str, float]]]:
         out.append([{"x": round(x, 2), "y": round(y, 2)}, {"x": round(x + w, 2), "y": round(y, 2)},
                     {"x": round(x + w, 2), "y": round(y + h, 2)}, {"x": round(x, 2), "y": round(y + h, 2)}])
     return out
+
+
+def main_location(name: str) -> str | None:
+    """'HRM / Steckel Mill' → 'HRM'; None when the name has no main-location part."""
+    head, sep, rest = (name or "").partition(" / ")
+    if not sep or not head.strip() or not rest.strip():
+        return None
+    return head.strip()
+
+
+def location_groups(zones: list[Any]) -> dict[str, str] | None:
+    """Area id → main location when the map shows main locations (see MAIN_LOCATIONS_MAX);
+    None to show every area. A drawn layout always shows its areas."""
+    if len(zones) <= AUTO_LAYOUT_MAX or any(z.polygon for z in zones):
+        return None
+    out: dict[str, str] = {}
+    for z in zones:
+        k = main_location(z.name)
+        if k is None:
+            return None
+        out[z.id] = k
+    return out if 2 <= len(set(out.values())) <= MAIN_LOCATIONS_MAX else None
+
+
+def location_grid_cols(n: int) -> int:
+    """Main-location tiles: 4 columns for a few, 5 for 21 to 31 (JSL-HSR: 24 + 1 → 5 x 5)."""
+    return 5 if n > 20 else 4
 
 
 def pin_positions(polygon: list[dict[str, float]], n: int) -> list[tuple[float, float]]:
@@ -251,41 +287,71 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
     flagged_ids = {d.permitId for d in drafts if d.ruleKey in (
         "loto_not_verified", "gas_test_overdue", "hot_work_blocked_by_impairment", "impairment_controls_missing",
         "competency_expiring") and d.permitId}
-    by_zone: dict[str, list[PermitView]] = defaultdict(list)
-    for p in snap.permits:
-        if p.areaId and ((p.status in MAP_STATUSES and is_open(p)) or expired_open(p, now)):
-            by_zone[p.areaId].append(p)
+    on_map = [p for p in snap.permits if (p.status in MAP_STATUSES and is_open(p)) or expired_open(p, now)]
     zones_out, pins = [], []
     ordered = sorted(snap.zones, key=lambda z: (z.sortOrder if z.sortOrder is not None else 9999, z.name))
+    zone_name = {z.id: z.name for z in ordered}
     imps_by_zone = {z.id: sorted(i.code for i in snap.impairments if i.areaId == z.id and i.is_in_force(now))
                     for z in ordered}
     all_undrawn = bool(ordered) and not any(z.polygon for z in ordered)
-    auto = dict(zip([z.id for z in ordered], auto_grid(len(ordered)), strict=True)) if all_undrawn else {}
-    for z in ordered:
-        polygon = z.polygon or auto.get(z.id) or []
-        zp = sorted(by_zone.get(z.id, []), key=lambda p: (p.type, p.number))
-        imp_codes = imps_by_zone[z.id]
-        zones_out.append({
-            "id": z.id, "name": z.name, "polygon": polygon, "impairmentCodes": imp_codes,
+    groups = location_groups(ordered) if all_undrawn else None
+
+    # Tiles: (id, name, member area ids). One per area, or one per main location; plus
+    # "Location not specified" when showing main locations, or when an automatic layout
+    # has permits that name no area of the plant.
+    if groups is not None:
+        keys = sorted(set(groups.values()), key=str.casefold)
+        tiles = [(f"loc:{k}", k, [z.id for z in ordered if groups[z.id] == k]) for k in keys]
+        tile_of = {aid: f"loc:{k}" for aid, k in groups.items()}
+    else:
+        tiles = [(z.id, z.name, [z.id]) for z in ordered]
+        tile_of = {z.id: z.id for z in ordered}
+    no_area = [p for p in on_map if p.areaId not in tile_of]
+    if all_undrawn and (groups is not None or no_area):
+        tiles.append((NOT_SPECIFIED_ID, NOT_SPECIFIED_NAME, []))
+        for p in no_area:
+            tile_of.setdefault(p.areaId or "", NOT_SPECIFIED_ID)
+    cols = location_grid_cols(len(tiles)) if groups is not None else None
+    grid = auto_grid(len(tiles), cols) if all_undrawn else []
+    drawn = {z.id: z.polygon for z in ordered}
+
+    by_tile: dict[str, list[PermitView]] = defaultdict(list)
+    for p in on_map:
+        t = tile_of.get(p.areaId or "")
+        if t is not None:
+            by_tile[t].append(p)
+    for i, (tid, tname, members) in enumerate(tiles):
+        polygon = grid[i] if all_undrawn else (drawn.get(tid) or [])
+        zp = sorted(by_tile.get(tid, []), key=lambda p: (p.type, p.number))
+        imp_codes = sorted({c for a in members for c in imps_by_zone.get(a, [])})
+        tile = {
+            "id": tid, "name": tname, "polygon": polygon, "impairmentCodes": imp_codes,
             "activeCount": sum(1 for p in zp if p.status == "ACTIVE"), "permitCount": len(zp),
-            "dimmed": area is not None and z.id != area,
-        })
+            "dimmed": area is not None and area not in members,
+        }
+        if groups is not None or tid == NOT_SPECIFIED_ID:
+            tile.update({"kind": "location" if members else "none", "areaIds": members})
+        zones_out.append(tile)
         for p, (x, y) in zip(zp, pin_positions(polygon, len(zp)), strict=False):
             pins.append({
                 "permitId": p.id, "number": p.number, "type": p.type, "x": x, "y": y,
-                "areaId": z.id, "status": p.status,
+                "areaId": tid, "status": p.status,
                 "overdue": expired_open(p, now), "flagged": p.id in flagged_ids,
+                "areaName": zone_name.get(p.areaId or ""), "location": p.location,
+                "validTo": iso(p.validTo),
             })
     map_out = {
         "layoutImageUrl": snap.layout.imageUrl,
         "hasGeometry": any(z.polygon for z in snap.zones),
         "autoLayout": all_undrawn,
-        "autoRows": auto_grid_shape(len(ordered))[1] if all_undrawn else 0,
+        "autoRows": auto_grid_shape(len(tiles), cols)[1] if all_undrawn else 0,
+        "grouped": groups is not None,
+        "areaCount": len(ordered),
         "zones": zones_out,
         "pins": pins,
         "conflicts": [
-            {"areaIds": c.areaIds, "label": c.label, "permitIds": list(c.permitIds), "severity": c.severity,
-             "distanceM": c.distanceM}
+            {"areaIds": [tile_of.get(a, a) for a in c.areaIds], "label": c.label, "permitIds": list(c.permitIds),
+             "severity": c.severity, "distanceM": c.distanceM}
             for c in conflicts
         ],
     }

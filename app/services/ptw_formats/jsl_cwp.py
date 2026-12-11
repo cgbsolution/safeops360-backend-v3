@@ -1125,8 +1125,8 @@ def closure_on_paper(sig: dict[str, Any]) -> list[str]:
     """The closure boxes signed or dated on the paper, as "Permit Issuer (2026-12-08 12:50)".
 
     Any one means the work is finished and the permit is closed, or being closed, on paper.
-    Such a paper is refused as a new permit (client, 2026-12-08): a paper permit is digitised
-    while the work is open and closed later by scanning the closed paper (close_from_paper)."""
+    Such a paper was submitted late: it is recorded straight as closed and tagged late
+    submitted (service.import_paper; client, 2026-12-11)."""
     found: list[str] = []
     for key, label in CLOSURE_SIGNATURE_KEYS:
         s = sig.get(key) if isinstance(sig, dict) else None
@@ -1138,19 +1138,6 @@ def closure_on_paper(sig: dict[str, Any]) -> list[str]:
     return found
 
 
-def closed_paper_issue(sig: dict[str, Any]) -> Issue | None:
-    """Blocking issue for a paper whose closure is already signed or dated, else None."""
-    found = closure_on_paper(sig)
-    if not found:
-        return None
-    return Issue("declaration",
-                 "This paper permit is already closed: the closure is signed or dated on the paper ("
-                 + ", ".join(found) + "). A permit that is closed on paper cannot be raised in the system. "
-                 "Digitise a paper permit while the work is still open, then close it by scanning the closed "
-                 "paper on its permit page. If these closure boxes were read wrongly, untick them and clear "
-                 "their date and time.", blocking=True)
-
-
 def paper_stage(sig: dict[str, Any]) -> tuple[str, list[str]]:
     """Signatures on the paper → how the digital permit starts.
 
@@ -1158,7 +1145,7 @@ def paper_stage(sig: dict[str, Any]) -> tuple[str, list[str]]:
     never goes through the approval steps in the tool (decided with the client 2026-12-07).
     It starts ACTIVE (issued on paper) and is closed later by scanning the closed paper
     (service.close_from_paper). CLOSED means the closure is already signed or dated on the
-    paper: such a paper cannot be raised at all (closed_paper_issue; client, 2026-12-08)."""
+    paper: it is recorded directly as closed, never open, and tagged late submitted."""
     def signed(k: str) -> bool:
         return bool((sig.get(k) or {}).get("signed"))
 
@@ -1172,12 +1159,12 @@ def paper_stage(sig: dict[str, Any]) -> tuple[str, list[str]]:
 
 
 STAGE_LABEL = {
-    # Paper permits start ACTIVE; CLOSED (closure already signed on the paper) is refused. The
-    # others are kept for records digitised before 2026-12-07.
+    # Paper permits start ACTIVE; CLOSED (closure already signed on the paper) is recorded closed,
+    # late submitted. The others are kept for records digitised before 2026-12-07.
     "ISSUER": "Waiting for the Issuer to approve in the tool",
     "AREA_INCHARGE": "Waiting for the Area In-charge to approve in the tool",
     "ACTIVE": "Active (issued on paper): closed by scanning the closed paper permit",
     "WORK_COMPLETED": "Work completed (closure signed by the receiver on paper)",
     "HANDBACK": "Handed back (closure signed by receiver and issuer on paper)",
-    "CLOSED": "Already closed on paper: cannot be raised as a new permit",
+    "CLOSED": "Closed on paper: recorded directly as closed (not opened) and tagged Late submitted",
 }

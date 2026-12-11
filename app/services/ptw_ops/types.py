@@ -53,6 +53,7 @@ class PermitView:
     crewCertExpiring7d: int = 0
     lastActivityAt: datetime | None = None        # newest evidence / gas reading / event
     onPaper: bool = False                         # digitised from paper: run and closed on paper
+    location: str | None = None                   # the work location as written on the permit
 
     @property
     def step(self) -> str:

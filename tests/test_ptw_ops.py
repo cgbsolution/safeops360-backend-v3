@@ -27,7 +27,17 @@ from app.services.ptw_ops.derived import (
     starting_2h,
 )
 from app.services.ptw_ops.engine import reconcile
-from app.services.ptw_ops.payload import Extras, auto_grid, auto_grid_shape, build, pack_lanes, pin_positions, zero_baseline_delta
+from app.services.ptw_ops.payload import (
+    NOT_SPECIFIED_ID,
+    Extras,
+    auto_grid,
+    auto_grid_shape,
+    build,
+    main_location,
+    pack_lanes,
+    pin_positions,
+    zero_baseline_delta,
+)
 from app.services.ptw_ops.rules import (
     RULES,
     approval_sla_breach,
@@ -408,12 +418,82 @@ def test_few_undrawn_zones_keep_four_columns():
 
 
 def test_auto_grid_sizes_stay_positive():
-    for n in (1, 2, 22, 40, 226):
-        polys = auto_grid(n)
+    for n, cols in ((1, None), (2, None), (22, None), (40, None), (226, None), (25, 5), (3, 5)):
+        polys = auto_grid(n, cols)
         assert len(polys) == n
         for poly in polys:
             assert poly[2]["x"] > poly[0]["x"] and poly[2]["y"] > poly[0]["y"]
             assert all(0 <= q["x"] <= 100 and 0 <= q["y"] <= 100 for q in poly)
+
+
+JSL_GROUPS = ["Admin", "CE", "CIVIL", "CRD", "F&S", "HORTI", "HRM", "IAGRM", "INV_SM", "IT", "LOGI", "Non-Ferrous",
+              "OHC", "PROJECT", "QA", "Raw Material", "SECRTY", "SMF", "SMS-1", "SMS-2", "SPD-1", "SPD-2", "SPD-3", "UTLY"]
+
+
+def _jsl_zones() -> list[ZoneView]:
+    # JSL-HSR: 226 areas named "Department / Area", none drawn.
+    return [ZoneView(f"z{i:03d}", f"{JSL_GROUPS[i % 24]} / Area {i:03d}") for i in range(226)]
+
+
+def test_main_location_is_the_part_before_the_slash():
+    assert main_location("HRM / Steckel Mill") == "HRM"
+    assert main_location("Raw Material / RMHS Yard") == "Raw Material"
+    assert main_location("CRD_Z Mill") is None and main_location("HRM / ") is None and main_location("") is None
+
+
+def test_many_areas_named_by_main_location_show_main_locations():
+    z = _jsl_zones()
+    hrm = next(x for x in z if x.name.startswith("HRM / "))
+    ps = [permit(id="a", number="PTW-A", areaId=hrm.id),
+          permit(id="b", number="PTW-B", areaId=None, location="Roll shop near gate 4"),
+          permit(id="c", number="PTW-C", areaId="gone", status="ISSUED")]   # area not of this plant
+    m = build(snap(ps, zones=z), _extras())["map"]
+    assert m["grouped"] and m["areaCount"] == 226
+    assert [t["name"] for t in m["zones"]] == sorted(JSL_GROUPS, key=str.casefold) + ["Location not specified"]
+    assert m["autoRows"] == 5 and len({t["polygon"][0]["x"] for t in m["zones"]}) == 5
+    tiles = {t["id"]: t for t in m["zones"]}
+    assert tiles["loc:HRM"]["permitCount"] == 1 and tiles["loc:HRM"]["activeCount"] == 1
+    assert len(tiles["loc:HRM"]["areaIds"]) == sum(1 for x in z if x.name.startswith("HRM / "))
+    assert tiles[NOT_SPECIFIED_ID]["permitCount"] == 2 and tiles[NOT_SPECIFIED_ID]["kind"] == "none"
+    pins = {p["permitId"]: p for p in m["pins"]}
+    assert pins["a"]["areaId"] == "loc:HRM" and pins["a"]["areaName"] == hrm.name
+    assert pins["b"]["areaId"] == NOT_SPECIFIED_ID and pins["b"]["location"] == "Roll shop near gate 4"
+    assert pins["c"]["areaId"] == NOT_SPECIFIED_ID
+    assert sum(t["permitCount"] for t in m["zones"]) == len(m["pins"]) == 3
+
+
+def test_main_location_tiles_carry_their_areas_impairments():
+    z = _jsl_zones()
+    hrm = [x for x in z if x.name.startswith("HRM / ")]
+    out = build(snap([], impairments=[imp(areaId=hrm[0].id, code="SZ-1"), imp(id="i2", areaId=hrm[1].id, code="FA-2")],
+                     zones=z), _extras())
+    tiles = {t["id"]: t for t in out["map"]["zones"]}
+    assert tiles["loc:HRM"]["impairmentCodes"] == ["FA-2", "SZ-1"]
+
+
+def test_few_areas_or_unprefixed_names_keep_one_tile_per_area():
+    few = [ZoneView(f"z{i:02d}", f"{JSL_GROUPS[i % 3]} / Area {i:02d}") for i in range(22)]
+    m = build(snap([permit(areaId="z05")], zones=few), _extras())["map"]
+    assert not m["grouped"] and len(m["zones"]) == 22 and m["pins"][0]["areaId"] == "z05"
+    mixed = _jsl_zones() + [ZoneView("x", "Workshop")]   # one area without a main location
+    assert not build(snap([], zones=mixed), _extras())["map"]["grouped"]
+
+
+def test_a_drawn_layout_is_never_grouped():
+    z = _jsl_zones()
+    z[0] = ZoneView(z[0].id, z[0].name, demo.rect(0, 0, 10, 10))
+    m = build(snap([permit(areaId=None)], zones=z), _extras())["map"]
+    assert not m["grouped"] and len(m["zones"]) == 226 and not m["pins"]
+
+
+def test_an_auto_layout_shows_permits_with_no_area_under_location_not_specified():
+    z = [ZoneView("a", "A"), ZoneView("b", "B")]
+    m = build(snap([permit(id="p1", areaId="a"), permit(id="p2", number="PTW-2", areaId=None)], zones=z), _extras())["map"]
+    assert [t["id"] for t in m["zones"]] == ["a", "b", NOT_SPECIFIED_ID]
+    assert {p["permitId"]: p["areaId"] for p in m["pins"]} == {"p1": "a", "p2": NOT_SPECIFIED_ID}
+    # ...and no such tile while every permit has an area.
+    m = build(snap([permit(areaId="a")], zones=z), _extras())["map"]
+    assert [t["id"] for t in m["zones"]] == ["a", "b"]
 
 
 def test_pack_lanes_caps_at_three():

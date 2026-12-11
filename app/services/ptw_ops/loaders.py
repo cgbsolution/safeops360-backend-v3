@@ -117,6 +117,7 @@ def _permit_sql(s: dict[str, bool]) -> str:
     # Only schema flags are interpolated — never request input.
     return f"""
 SELECT p.id, p.number, p.type::text AS type, p.status::text AS status, p."plantId", p."areaId",
+       COALESCE(NULLIF(p."specificLocation", ''), p.location) AS work_location,
        p."validFrom", p."validTo", p."createdAt", p."issuerId", p."receiverId", p."contractorCompanyId",
        p."contractorName", p."closureType", p."closedAt", p."activatedAt", p."workCompletedAt",
        p."cancelledAt", p."suspendedReason", p."suspendedAt", p."issuedAt", p."siteVerifiedAt",
@@ -230,6 +231,7 @@ async def load_permits(db: AsyncSession, s: dict[str, bool], plant_id: str, now:
             hasActiveFlra=bool(r.currentActiveFlraId), satisfiedControls=controls,
             crewCertMinExpiry=_utc(r.cert_min), crewCertExpiringCount=int(r.cert_exp or 0),
             crewCertExpiring7d=int(r.cert_exp7 or 0), onPaper=bool(getattr(r, "on_paper", False)),
+            location=getattr(r, "work_location", None),
         )
         p.stepEnteredAt = _step_entered(r, p.step)
         acts = [d for d in (_utc(r.last_act), _utc(r.gas_at), _utc(r.step_at)) if d]

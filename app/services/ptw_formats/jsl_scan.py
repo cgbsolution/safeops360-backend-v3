@@ -34,6 +34,8 @@ from app.services import ptw_scan as base
 from app.services.ptw_formats import jsl_cwp
 
 LOW = base.LOW_CONFIDENCE
+# What the Control Center map calls a permit with no area of the plant.
+NOT_SPECIFIED = "Location not specified"
 MAX_TOKENS_FRONT = 3600
 MAX_TOKENS_BACK = 1600
 # A full front (7 persons, LOTO, gas, closure) is ~2,000 output tokens: 15-25 s. The scan has its
@@ -534,10 +536,13 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         else:
             sid, sname, sscore = suggest_area(front["location"], front.get("unit"), m.areas)
             area_id = sid
+            # No area matches: the permit is filed under "Location not specified" (no area),
+            # still flagged so someone who knows the area can pick it.
             fields["area"] = {"value": sid, "text": front["location"], "confidence": round(sscore, 2),
-                              "status": "low" if sid else "unresolved",
+                              "status": "low",
                               "note": (f"Suggested from the location: {sname}. Check it." if sid
-                                       else "Pick the area on the form."),
+                                       else f"No area of this plant matches the location, so it goes under "
+                                            f"{NOT_SPECIFIED}. Pick an area if you know it."),
                               "candidates": mt.candidates}
     else:
         fields["area"] = {"value": None, "text": None, "confidence": 0, "status": "blank", "note": None}
@@ -638,11 +643,11 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         warnings.append("Pick the Receiver, Issuer and Area In-charge as users before creating the permit.")
 
     closure_items = {k: ("DONE" if v else None) for k, v in front["closureItems"].items()}
-    # A closure signed or dated shows as stage CLOSED, which the page refuses (live, from the
-    # boxes as corrected); ticks without one are only a prompt to look at the paper.
+    # A closure signed or dated shows as stage CLOSED: recorded directly as closed, late
+    # submitted (live, from the boxes as corrected); ticks without one are only a prompt.
     if not jsl_cwp.closure_on_paper(signatures) and any(closure_items.values()):
         warnings.append("Closure ticks were read on the paper, but no closure signature or date. Check the paper: "
-                        "a permit that is already closed on paper cannot be raised.")
+                        "if it is closed, tick the closure signatures and it is recorded as closed.")
     flagged = sum(1 for f in fields.values() if f["status"] in ("low", "unreadable", "unresolved"))
     flagged += sum(1 for c, v in front["conf"].get("checks", {}).items() if record["safetyChecks"][c]["answer"] and v < LOW)
     block_conf = {k: v for k, v in (back.get("blockConf") or {}).items() if k in back_side}
