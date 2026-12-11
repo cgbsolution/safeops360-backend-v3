@@ -27,7 +27,7 @@ from app.services.ptw_ops.derived import (
     starting_2h,
 )
 from app.services.ptw_ops.engine import reconcile
-from app.services.ptw_ops.payload import Extras, auto_grid, build, pack_lanes, pin_positions, zero_baseline_delta
+from app.services.ptw_ops.payload import Extras, auto_grid, auto_grid_shape, build, pack_lanes, pin_positions, zero_baseline_delta
 from app.services.ptw_ops.rules import (
     RULES,
     approval_sla_breach,
@@ -388,27 +388,23 @@ def test_undrawn_zones_get_an_auto_layout_with_pins():
     assert len(out["map"]["pins"]) == 1
 
 
-def test_many_undrawn_zones_show_only_those_with_work():
-    # JSL-HSR: 226 areas, none drawn. Laid out all at once they got negative heights.
+def test_many_undrawn_zones_are_all_laid_out_in_a_tall_grid():
+    # JSL-HSR: 226 areas, none drawn. Laid out in 4 columns they got negative heights.
     z = [ZoneView(f"z{i:03d}", f"Area {i:03d}") for i in range(226)]
     out = build(snap([permit(areaId="z100")], zones=z), _extras())
     m = out["map"]
-    assert m["autoLayout"] and m["hiddenZones"] == 225 and len(m["zones"]) == 226
-    assert [x["id"] for x in m["zones"] if x["polygon"]] == ["z100"]
-    assert len(m["pins"]) == 1
+    assert m["autoLayout"] and m["autoRows"] == 38 and len(m["zones"]) == 226
+    assert all(len(x["polygon"]) == 4 for x in m["zones"])
+    assert len(m["pins"]) == 1 and m["pins"][0]["areaId"] == "z100"
+    assert len({x["polygon"][0]["x"] for x in m["zones"]}) == 6
 
 
-def test_many_undrawn_zones_with_no_work_lay_out_nothing():
-    z = [ZoneView(f"z{i:03d}", f"Area {i:03d}") for i in range(60)]
-    out = build(snap([], zones=z), _extras())
-    assert out["map"]["autoLayout"] and out["map"]["hiddenZones"] == 60
-    assert not any(x["polygon"] for x in out["map"]["zones"])
-
-
-def test_few_undrawn_zones_are_all_laid_out():
+def test_few_undrawn_zones_keep_four_columns():
     z = [ZoneView(f"z{i:02d}", f"Area {i:02d}") for i in range(22)]
     out = build(snap([], zones=z), _extras())
-    assert out["map"]["hiddenZones"] == 0 and all(len(x["polygon"]) == 4 for x in out["map"]["zones"])
+    m = out["map"]
+    assert m["autoRows"] == 6 and all(len(x["polygon"]) == 4 for x in m["zones"])
+    assert len({x["polygon"][0]["x"] for x in m["zones"]}) == 4
 
 
 def test_auto_grid_sizes_stay_positive():

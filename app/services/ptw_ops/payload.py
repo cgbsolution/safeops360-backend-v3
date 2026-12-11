@@ -55,9 +55,9 @@ DUE_SOON_MIN = 60
 ON_TIME_GRACE = timedelta(minutes=60)
 MAX_LANES = 3
 MAP_STATUSES = RUNNING_STATUSES  # pins: issued / active / suspended (+ expired-open)
-# More undrawn areas than this (JSL-HSR has 226): the automatic map shows only the areas with
-# work (a permit on the map, an impairment in force, or the filtered area). The rest stay in
-# the zone list for site guidance; a drawn layout shows every zone.
+# Undrawn areas are laid out as a grid of named tiles. Up to this many fit the map's 2:1 box in
+# 4 columns; a bigger plant (JSL-HSR has 226) gets 6 columns and a taller map that scrolls
+# (the payload's autoRows tells the page how tall to draw it). Every area is always shown.
 AUTO_LAYOUT_MAX = 40
 
 
@@ -109,20 +109,28 @@ def impairment_status(imp: ImpairmentView, now: datetime) -> str:
     return "on_track"
 
 
+def auto_grid_shape(n: int) -> tuple[int, int]:
+    """(columns, rows) of the automatic layout for n zones."""
+    if n <= 0:
+        return 0, 0
+    cols = min(4 if n <= AUTO_LAYOUT_MAX else 6, max(1, math.ceil(math.sqrt(n * 2))))
+    return cols, math.ceil(n / cols)
+
+
 def auto_grid(n: int) -> list[list[dict[str, float]]]:
     """Placeholder rectangles for zones nobody has drawn yet, so the map is
     usable from day one. Display only — SIMOPS distance never uses these."""
     if n <= 0:
         return []
-    cols = min(4, max(1, math.ceil(math.sqrt(n * 2))))
-    rows = math.ceil(n / cols)
-    gap = min(2.0, 20.0 / (rows + 1))  # gaps take at most 20 %, so a zone never gets a negative size
-    w = (100 - gap * (cols + 1)) / cols
-    h = (100 - gap * (rows + 1)) / rows
+    cols, rows = auto_grid_shape(n)
+    gap_x = 2.0
+    gap_y = min(2.0, 20.0 / (rows + 1))  # gaps take at most 20 %, so a zone never gets a negative height
+    w = (100 - gap_x * (cols + 1)) / cols
+    h = (100 - gap_y * (rows + 1)) / rows
     out = []
     for i in range(n):
         r, c = divmod(i, cols)
-        x, y = gap + c * (w + gap), gap + r * (h + gap)
+        x, y = gap_x + c * (w + gap_x), gap_y + r * (h + gap_y)
         out.append([{"x": round(x, 2), "y": round(y, 2)}, {"x": round(x + w, 2), "y": round(y, 2)},
                     {"x": round(x + w, 2), "y": round(y + h, 2)}, {"x": round(x, 2), "y": round(y + h, 2)}])
     return out
@@ -252,10 +260,7 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
     imps_by_zone = {z.id: sorted(i.code for i in snap.impairments if i.areaId == z.id and i.is_in_force(now))
                     for z in ordered}
     all_undrawn = bool(ordered) and not any(z.polygon for z in ordered)
-    laid_out = ordered
-    if all_undrawn and len(ordered) > AUTO_LAYOUT_MAX:
-        laid_out = [z for z in ordered if by_zone.get(z.id) or imps_by_zone[z.id] or z.id == area]
-    auto = dict(zip([z.id for z in laid_out], auto_grid(len(laid_out)), strict=True)) if all_undrawn else {}
+    auto = dict(zip([z.id for z in ordered], auto_grid(len(ordered)), strict=True)) if all_undrawn else {}
     for z in ordered:
         polygon = z.polygon or auto.get(z.id) or []
         zp = sorted(by_zone.get(z.id, []), key=lambda p: (p.type, p.number))
@@ -275,7 +280,7 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
         "layoutImageUrl": snap.layout.imageUrl,
         "hasGeometry": any(z.polygon for z in snap.zones),
         "autoLayout": all_undrawn,
-        "hiddenZones": len(ordered) - len(laid_out) if all_undrawn else 0,
+        "autoRows": auto_grid_shape(len(ordered))[1] if all_undrawn else 0,
         "zones": zones_out,
         "pins": pins,
         "conflicts": [
