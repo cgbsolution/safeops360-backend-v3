@@ -1,0 +1,96 @@
+# Every push to main deploys the backend to
+# https://safeops360-jsl-api.azurewebsites.net (Azure App Service, Python 3.12).
+# main_safeops-server.yml is separate: it deploys the live backend, safeops-server.
+#
+# No secrets are stored in this repo or in GitHub. Azure trusts pushes to this
+# repo's main branch through the managed identity safeops360-jsl-github-deploy,
+# which can only touch safeops360-jsl and safeops360-jsl-api. The ids below are
+# identifiers, not credentials. App settings (DATABASE_URL, JWT_SECRET, ...) live
+# on the App Service and are not changed by a deploy.
+#
+# Database changes are NOT applied here. Run them before pushing code that needs them.
+
+name: Deploy to Azure JSL
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: azure-jsl
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # App Service installs from requirements.txt, which lists only the extras.
+      # The main packages are in pyproject.toml, so ship one combined list.
+      - name: Package
+        run: |
+          mkdir "$RUNNER_TEMP/pkg"
+          cp -r app alembic alembic.ini pyproject.toml "$RUNNER_TEMP/pkg/"
+          python - "$RUNNER_TEMP/pkg/requirements.txt" <<'PY'
+          import re, sys, tomllib
+          name = lambda r: re.split(r"[\s<>=!~;\[]", r, maxsplit=1)[0].lower().replace("_", "-")
+          main = tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]
+          extra = [l.strip() for l in open("requirements.txt") if l.strip() and not l.lstrip().startswith("#")]
+          have = {name(r) for r in main}
+          reqs = main + [r for r in extra if name(r) not in have]
+          open(sys.argv[1], "w").write("\n".join(reqs) + "\n")
+          print(len(reqs), "packages")
+          PY
+          (cd "$RUNNER_TEMP/pkg" && zip -qr "$RUNNER_TEMP/app.zip" .)
+
+      # Stop here, before the site is touched, if a package or the code is broken.
+      - name: Check it installs and compiles
+        run: |
+          pip install --quiet -r "$RUNNER_TEMP/pkg/requirements.txt"
+          python -m compileall -q "$RUNNER_TEMP/pkg/app"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: ${{ runner.temp }}/app.zip
+          retention-days: 3
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write # sign in to Azure without a stored password
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+
+      - uses: azure/login@v2
+        with:
+          client-id: 042d0b94-150f-42d7-964d-7fa673e5e69e
+          tenant-id: f6cf7119-d8ec-496a-b600-5894b83da261
+          subscription-id: 3e56d6e6-2f72-41ba-b5c7-f1bf397dd26d
+
+      - name: Deploy
+        run: az webapp deploy -g Safeops1 -n safeops360-jsl-api --src-path app.zip --type zip --only-show-errors -o none
+
+      - name: Check the API answers
+        run: |
+          url="https://safeops360-jsl-api.azurewebsites.net/health"
+          for i in $(seq 1 40); do
+            if curl -fsS -m 30 "$url"; then echo; echo "API is up"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::The API did not come up at $url"; exit 1
