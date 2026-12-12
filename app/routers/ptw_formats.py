@@ -10,6 +10,8 @@
   POST /api/ptw/formats/jsl/import           the reviewed paper permit → a full digital
                                              permit, positioned where the paper's
                                              signatures put it (PTW.CREATE)
+  GET  /api/ptw/formats/jsl/ocr-accuracy     per digitised permit, how much was typed or
+                                             corrected by hand, and the plant's rate (PTW.READ)
   GET  /api/ptw/{permit_id}/form             the format record of one permit (PTW.READ)
   POST /api/ptw/{permit_id}/form/gas-tests   add a row to the gas-test log (PTW.UPDATE)
 
@@ -127,11 +129,16 @@ async def check_jsl_permit(
         vi = jsl_cwp.validity_issue(valid_to, datetime.now(timezone.utc), stage=body.stage.upper())
         if vi:
             issues.insert(0, vi)
+    duplicate = None
     if body.paperSerialNo and body.plantId:
         dup = await fmt.paper_duplicate(db, body.plantId, body.paperSerialNo, rec["unit"], fmt.parse_dt(body.validFrom))
         if dup is not None:
-            issues.insert(0, jsl_cwp.Issue("workDescription", fmt.duplicate_message(body.paperSerialNo, dup), blocking=True))
-    return {"issues": [i.as_dict() for i in issues], "applicableBlocks": jsl_cwp.applicable_blocks(rec["workTypes"]),
+            msg = fmt.duplicate_message(body.paperSerialNo, dup, closed_paper=(body.stage or "").upper() == "CLOSED")
+            issues.insert(0, jsl_cwp.Issue("workDescription", msg, blocking=True))
+            # Shown at the top of the review with a link to the permit already made from this paper.
+            duplicate = {"id": dup.id, "number": dup.number, "status": dup.status.value, "message": msg}
+    return {"issues": [i.as_dict() for i in issues], "duplicate": duplicate,
+            "applicableBlocks": jsl_cwp.applicable_blocks(rec["workTypes"]),
             "gasTestApplies": jsl_cwp.gas_test_applies(rec["workTypes"], rec["gasLog"]),
             "gasRows": [jsl_cwp.gas_row_verdict(g, hot_work="HOT_WORK" in rec["workTypes"]).__dict__ for g in rec["gasLog"]]}
 
@@ -216,6 +223,18 @@ async def import_jsl_permit(
 ) -> dict[str, Any]:
     await _require(db, user, CREATE, body.plantId)
     return await fmt.import_paper(db, user, body.model_dump())
+
+
+# ── OCR accuracy: how much of each scan was entered by hand ────────────────
+@router.get("/formats/jsl/ocr-accuracy")
+async def jsl_ocr_accuracy(
+    plantId: str = Query(..., min_length=1, max_length=64),
+    days: int = Query(90, ge=1, le=730),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await _require(db, user, READ, plantId)
+    return await fmt.ocr_accuracy_view(db, user, plantId, days)
 
 
 # ── one permit's format record ─────────────────────────────────────────────

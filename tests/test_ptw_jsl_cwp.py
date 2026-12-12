@@ -1031,8 +1031,9 @@ def test_duplicate_of_an_open_permit_points_to_closing_it():
     open_dup = SimpleNamespace(number="PTW-JSL-HSR-00005", status=PermitStatus.ACTIVE)
     assert "close it there with this closed paper" in fmt.duplicate_message("0504", open_dup, closed_paper=True)
     assert "already digitised" in fmt.duplicate_message("0504", open_dup)
-    closed_dup = SimpleNamespace(number="PTW-JSL-HSR-00005", status=PermitStatus.CLOSED)
-    assert "already digitised" in fmt.duplicate_message("0504", closed_dup, closed_paper=True)
+    closed_dup = SimpleNamespace(number="PTW-JSL-HSR-00006", status=PermitStatus.CLOSED)
+    assert "already recorded as PTW-JSL-HSR-00006, closed" in fmt.duplicate_message("0509", closed_dup, closed_paper=True)
+    assert "cancel" not in fmt.duplicate_message("0509", closed_dup)
 
 
 async def test_import_refuses_a_paper_without_its_serial(monkeypatch):

@@ -21,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.ptw_cc import load_shifts
+from app.services.ptw_formats.service import names_on_paper
 from app.services.ptw_ops import defaults, steps
 from app.services.ptw_ops.payload import Extras
 from app.services.ptw_ops.shifts import range_window
@@ -428,8 +429,10 @@ async def load(
     name_ids |= set(owners.values()) | {i.approvedById for i in impairments} | {i.createdById for i in impairments}
     name_ids |= {e.get("ownerUserId") for e in (ctx["open_ex"] or [])}
     names = await load_names(db, {n for n in name_ids if n})
+    # A paper permit's receiver may have no user account: their name as written on the paper.
+    on_paper = await names_on_paper(db, [p.id for p in permits if not p.receiverId])
     for p in permits:
-        p.receiverName = names.get(p.receiverId or "")
+        p.receiverName = names.get(p.receiverId or "") or on_paper.get(p.id, {}).get("receiver")
     for z in zones:
         z.ownerName = names.get(z.ownerUserId or "")
     for i in impairments:

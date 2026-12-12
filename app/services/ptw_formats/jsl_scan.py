@@ -275,6 +275,23 @@ def _plain_dashes(v: str | None) -> str | None:
     return v.translate(_DASHES) if v else v
 
 
+# Letters a handwritten digit is misread as.
+_DIGIT_LOOKALIKE = str.maketrans({"O": "0", "o": "0", "S": "5", "s": "5", "I": "1", "l": "1", "B": "8", "Z": "2", "z": "2"})
+
+
+def clean_serial(v: Any) -> str | None:
+    """The paper number. One digit misread as a letter ("0S08" for 0508) blocks closing the permit
+    from its closed paper and slips past the duplicate check, so a lookalike letter standing
+    between digits becomes the digit when that makes the whole number digits. A number that
+    really has letters ("HRD/1042", "T-901", "12B") is left as it is."""
+    t = base._clean_str(v, 60)
+    if t and t[0] in "0123456789Oo" and t[-1] in "0123456789Oo" and sum(c.isdigit() for c in t) * 2 >= len(t):
+        fixed = t.translate(_DIGIT_LOOKALIKE)
+        if fixed.isdigit():
+            return fixed
+    return t
+
+
 def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("isPermit") is False:
         return {"isPermit": False}
@@ -288,7 +305,7 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
         conf[key] = c if v is not None else 0.0
         return v
 
-    out["serialNo"] = take("serialNo", lambda v: base._clean_str(v, 60))
+    out["serialNo"] = take("serialNo", clean_serial)
     out["unit"] = take("unit", lambda v: (base._clean_str(v, 4) or "").upper() or None)
     wt_raw, conf["workTypes"] = _fv(data.get("workTypes"))
     out["workTypes"] = jsl_cwp.clean_work_types(wt_raw)
@@ -392,7 +409,7 @@ def normalise_back(data: dict[str, Any]) -> dict[str, Any]:
     ver = data.get("verified") if isinstance(data.get("verified"), dict) else {}
     return {
         "present": True, "backSide": back, "blockConf": bconf,
-        "serialNo": base._clean_str(data.get("serialNo"), 60),
+        "serialNo": clean_serial(data.get("serialNo")),
         "otherPrecautions": base._clean_str(data.get("otherPrecautions"), 2000),
         "allBlocksCompleted": bool(data.get("allBlocksCompleted")),
         "verified": {k: _person(ver.get(k)) for k in ("receiver", "issuer", "areaIncharge", "gasTester")},
@@ -547,7 +564,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     else:
         fields["area"] = {"value": None, "text": None, "confidence": 0, "status": "blank", "note": None}
 
-    # People: the three signatories as user accounts.
+    # People: the three signatories as written, with the user account when there is one.
     people: dict[str, Any] = {}
     for key, src in (("receiver", "receiver"), ("issuer", "issuer"), ("areaIncharge", "areaIncharge")):
         name = (front["declaration"].get(src) or {}).get("name") or (front["closure"].get(src) or {}).get("name") \
@@ -639,8 +656,10 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         missing = [b for b in jsl_cwp.applicable_blocks(front["workTypes"]) if b not in (back.get("backSide") or {})]
         if missing:
             warnings.append("No ticks were read on the back side for block(s) " + ", ".join(missing) + ".")
-    if any(p["status"] != "ok" for p in people.values()):
-        warnings.append("Pick the Receiver, Issuer and Area In-charge as users before creating the permit.")
+    unnamed = [label for key, label in (("receiver", "Permit Receiver"), ("issuer", "Permit Issuer"),
+                                        ("areaIncharge", "Area In-charge")) if not people[key]["text"]]
+    if unnamed:
+        warnings.append("No name was read for the " + " and the ".join(unnamed) + ". Type it as written on the paper.")
 
     closure_items = {k: ("DONE" if v else None) for k, v in front["closureItems"].items()}
     # A closure signed or dated shows as stage CLOSED: recorded directly as closed, late

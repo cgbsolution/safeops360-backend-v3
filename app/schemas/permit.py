@@ -283,6 +283,15 @@ class PermitCreate(BaseModel):
     rescuePlan: str | None = None
 
 
+class PaperPermitCreate(PermitCreate):
+    """A permit digitised from paper: the receiver and issuer are whoever signed the paper, and
+    may have no user account (their names are kept on the form record). Built by
+    ptw_formats.service only, never from a request."""
+
+    issuerId: str | None = None  # type: ignore[assignment]
+    receiverId: str | None = None  # type: ignore[assignment]
+
+
 class PermitUpdate(BaseModel):
     """Edit the core details of a permit while it is still open (DRAFT /
     SUBMITTED — before any approval). Child collections (crew, isolations,

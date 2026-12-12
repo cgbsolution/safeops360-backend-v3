@@ -36,6 +36,7 @@ from app.models.user import User
 from app.services.access_scope import build_record_scope
 from app.services.permissions import PermissionContext, can
 from app.services.ptw_access import check_permit_access, permit_party_clause
+from app.services.ptw_formats.service import names_on_paper
 from app.services.ptw_report import build_register_xlsx, render_ptw_closeout_pdf
 
 router = APIRouter(prefix="/api/ptw", tags=["ptw-reports"])
@@ -96,6 +97,8 @@ async def export_register(
         | {p.receiverId for p in permits},
     )
 
+    # Signatories of a paper permit may have no user account: their names as written on the paper.
+    on_paper = await names_on_paper(db, [p.id for p in permits if not (p.issuerId and p.receiverId)])
     rows: list[dict[str, Any]] = []
     for p in permits:
         rows.append({
@@ -114,8 +117,8 @@ async def export_register(
             "validFrom": p.validFrom,
             "validTo": p.validTo,
             "originatorName": user_names.get(p.originatorId, "—"),
-            "issuerName": user_names.get(p.issuerId, "—"),
-            "receiverName": user_names.get(p.receiverId, "—"),
+            "issuerName": user_names.get(p.issuerId) or on_paper.get(p.id, {}).get("issuer", "—"),
+            "receiverName": user_names.get(p.receiverId) or on_paper.get(p.id, {}).get("receiver", "—"),
             "contractorName": p.contractorName,
             "flraRequired": bool(p.flraRequired),
             "issuedAt": p.issuedAt,
@@ -180,6 +183,8 @@ async def closeout_report(
     ids |= {i.isolationVerifiedById for i in permit.isolations} | {i.restoredById for i in permit.isolations}
     ids |= {ev.actorId for ev in permit.actionEvidence}
     names = await _names(db, ids)
+    on_paper = (await names_on_paper(db, [permit.id])).get(permit.id, {}) \
+        if not (permit.issuerId and permit.receiverId) else {}
 
     def n(uid: str | None) -> str:
         return names.get(uid, "—") if uid else "—"
@@ -230,8 +235,8 @@ async def closeout_report(
             "validFrom": permit.validFrom,
             "validTo": permit.validTo,
             "originatorName": n(permit.originatorId),
-            "issuerName": n(permit.issuerId),
-            "receiverName": n(permit.receiverId),
+            "issuerName": n(permit.issuerId) if permit.issuerId else on_paper.get("issuer", "—"),
+            "receiverName": n(permit.receiverId) if permit.receiverId else on_paper.get("receiver", "—"),
             "contractorName": permit.contractorName,
             "flraRequired": bool(permit.flraRequired),
             "gpsLatitude": permit.gpsLatitude,

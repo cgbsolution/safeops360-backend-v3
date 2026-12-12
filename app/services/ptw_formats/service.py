@@ -55,7 +55,7 @@ from app.models.permit import (
 )
 from app.models.ptw_format import PermitFormRecord
 from app.models.user import User
-from app.services.ptw_formats import jsl_cwp
+from app.services.ptw_formats import jsl_cwp, ocr_accuracy
 
 log = logging.getLogger("safeops360.ptw_formats")
 
@@ -192,6 +192,50 @@ async def _user_departments(db: AsyncSession, ids: list[str | None]) -> dict[str
     return {i: d for i, d in rows if d}
 
 
+SIGNATORIES = (("receiver", "Permit Receiver"), ("issuer", "Permit Issuer"), ("areaIncharge", "Area In-charge"))
+# A signature box on the paper -> whose it is.
+SIGNATURE_ROLE = {"receiver": "receiver", "issuer": "issuer", "areaIncharge": "areaIncharge",
+                  "closureReceiver": "receiver", "closureIssuer": "issuer", "closureAreaIncharge": "areaIncharge"}
+_ROLE_ID = {"receiver": "receiverId", "issuer": "issuerId", "areaIncharge": "areaInchargeId"}
+
+
+def _person_text(v: Any) -> str | None:
+    s = " ".join(str(v or "").split())
+    return s[:120] or None
+
+
+def written_signatories(body: dict[str, Any], sigs: dict[str, Any]) -> dict[str, dict[str, str | None]]:
+    """The Receiver, Issuer and Area In-charge of a paper permit: the name as written (in their
+    declaration box, else their closure or back-side box) and the linked user, if any."""
+    boxes = {"receiver": ("receiver", "closureReceiver", "checklistReceiver"),
+             "issuer": ("issuer", "closureIssuer", "checklistIssuer"),
+             "areaIncharge": ("areaIncharge", "closureAreaIncharge", "checklistAreaIncharge")}
+    out: dict[str, dict[str, str | None]] = {}
+    for key, _label in SIGNATORIES:
+        name = next((n for b in boxes[key] if (n := _person_text((sigs.get(b) or {}).get("writtenName")))), None)
+        uid = body.get(_ROLE_ID[key])
+        out[key] = {"name": name, "userId": str(uid)[:64] if uid else None}
+    return out
+
+
+async def names_on_paper(db: AsyncSession, permit_ids: list[str]) -> dict[str, dict[str, str]]:
+    """Permit id -> {receiver, issuer, areaIncharge: the name written on the paper}, for lists that
+    otherwise only know user accounts. Empty when the format table is not there."""
+    if not permit_ids:
+        return {}
+    try:
+        async with db.begin_nested():
+            rows = (await db.execute(
+                select(PermitFormRecord.permitId, PermitFormRecord.data["people"])
+                .where(PermitFormRecord.permitId.in_(permit_ids)).where(PermitFormRecord.source == "PAPER_SCAN")
+            )).all()
+    except Exception as e:  # noqa: BLE001
+        log.warning("names on paper unavailable: %s", str(e)[:200])
+        return {}
+    return {pid: {k: v["name"] for k, v in people.items() if isinstance(v, dict) and v.get("name")}
+            for pid, people in rows if isinstance(people, dict)}
+
+
 def _department_text(v: Any) -> str | None:
     s = " ".join(str(v or "").split())
     return s[:120] or None
@@ -251,17 +295,20 @@ async def _shift_id_for(db: AsyncSession, letter: str | None) -> str | None:
 # ── building the ordinary permit payload ───────────────────────────────────
 def build_permit_create(
     rec: dict[str, Any], *, plant_id: str, area_id: str | None, location: str, work_description: str,
-    valid_from: datetime, valid_to: datetime, receiver_id: str, issuer_id: str,
+    valid_from: datetime, valid_to: datetime, receiver_id: str | None, issuer_id: str | None,
     department_id: str | None, contractor_company_id: str | None, shift_id: str | None,
     gps: tuple[float | None, float | None] = (None, None),
     hira: tuple[str | None, str | None] = (None, None),
+    paper: bool = False,
 ):
+    """`paper`: a digitised paper permit, whose receiver and issuer may have no user account."""
     from app.schemas.permit import (  # noqa: PLC0415
         CrewMemberInput,
         GasTestParameterSpec,
         GasTestPlanInput,
         HazardAnnexureInput,
         IsolationInput,
+        PaperPermitCreate,
         PermitCreate,
     )
     from app.services.ptw_scan import guess_isolation_type, to_ppe_codes  # noqa: PLC0415
@@ -291,7 +338,7 @@ def build_permit_create(
             refreshFrequencyMinutes=120 if "CONFINED_SPACE" in wt else 240,
             parametersToTest=[GasTestParameterSpec(**p) for p in jsl_cwp.gas_plan_parameters(wt, rec["gasLog"])],
         )
-    return PermitCreate(
+    return (PaperPermitCreate if paper else PermitCreate)(
         type=base,
         hazards=[HazardAnnexureInput(hazardType=h) for h in jsl_cwp.extra_hazards(wt)],
         plantId=plant_id,
@@ -488,6 +535,9 @@ def duplicate_message(serial: Any, dup: Permit, *, closed_paper: bool = False) -
     if closed_paper and dup.status in PAPER_CLOSABLE:
         return (f"Paper permit no. {str(serial).strip()} is already in the system as {dup.number}, still open. "
                 f"Open {dup.number} and close it there with this closed paper.")
+    if dup.status == PermitStatus.CLOSED:
+        return (f"Paper permit no. {str(serial).strip()} is already recorded as {dup.number}, closed. "
+                "Nothing more is needed for this paper.")
     return (f"Paper permit no. {str(serial).strip()} is already digitised as {dup.number}. "
             "Open that permit instead; to digitise it again, cancel that one first.")
 
@@ -508,14 +558,18 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     rebase_gas_dates(rec["gasLog"], vf)
     if vf is None or vt is None or vt <= vf:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Check the permit's From and To date and time.")
-    receiver_id, issuer_id, aic_id = body.get("receiverId"), body.get("issuerId"), body.get("areaInchargeId")
-    if not (receiver_id and issuer_id and aic_id):
+    sigs_in = body.get("signatures") if isinstance(body.get("signatures"), dict) else {}
+    # The three signatories are taken as written on the paper; a user account is linked only when
+    # the person has one (client, 2026-12-12; until then all three had to be users).
+    people = written_signatories(body, sigs_in)
+    unnamed = [label for key, label in SIGNATORIES if not (people[key]["name"] or people[key]["userId"])]
+    if unnamed:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            "Pick the Permit Receiver, Permit Issuer and Area In-charge as users.")
-    if len({receiver_id, issuer_id, aic_id}) < 3:
+                            f"Enter the name of the {' and the '.join(unnamed)} as written on the paper.")
+    linked = [p["userId"] for p in people.values() if p["userId"]]
+    if len(set(linked)) < len(linked):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "Receiver, Issuer and Area In-charge must be three different people.")
-    sigs_in = body.get("signatures") if isinstance(body.get("signatures"), dict) else {}
     stage, stage_notes = jsl_cwp.paper_stage(sigs_in)
     # Closure already signed or dated on the paper: submitted after the job was closed. It is
     # recorded with everything on the paper straight as CLOSED (never open) and tagged late
@@ -547,33 +601,38 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     if dup is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, duplicate_message(body.get("paperSerialNo"), dup, closed_paper=late))
 
-    receiver = await db.get(User, receiver_id)
-    if receiver is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Permit Receiver: user not found.")
+    names = await _user_names(db, [*linked, user.id])
+    for p in people.values():
+        if p["userId"] not in names:  # no such account: the written name stands
+            p["userId"] = None
+        p["name"] = p["name"] or names.get(p["userId"] or "")
+    if not all(p["name"] for p in people.values()):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "Enter the names of the Receiver, Issuer and Area In-charge as written on the paper.")
+    receiver_id, issuer_id, aic_id = (people[k]["userId"] for k, _ in SIGNATORIES)
     dep_id, con_id = await _master_ids(db, plant_id, body.get("departmentId"), body.get("contractorCompanyId"))
     payload = build_permit_create(
         rec, plant_id=plant_id, area_id=body.get("areaId"), location=body.get("location") or "",
         work_description=body.get("workDescription") or "", valid_from=vf, valid_to=vt,
         receiver_id=receiver_id, issuer_id=issuer_id, department_id=dep_id,
-        contractor_company_id=con_id, shift_id=await _shift_id_for(db, rec["shift"]),
+        contractor_company_id=con_id, shift_id=await _shift_id_for(db, rec["shift"]), paper=True,
     )
     opts = CreateOptions(paper_import=True, attach_annexures=False,
                          workflow_record_type=jsl_cwp.WORKFLOW_RECORD_TYPE, start_workflow=False)
     permit = await create_permit_record(db, payload, user, opts)
-    names = await _user_names(db, [receiver_id, issuer_id, aic_id, user.id])
 
-    # Paper signatures: who (the matched user), when (as written, else a sensible default).
+    # Paper signatures: who (as written, linked to a user if there is one), when (as written,
+    # else a sensible default).
     def sig_at(key: str, fallback: datetime) -> datetime:
         return parse_dt((sigs_in.get(key) or {}).get("at")) or fallback
 
     end_default = min(vt, datetime.now(timezone.utc))
     signatures: dict[str, Any] = {}
-    for key, uid in (("receiver", receiver_id), ("issuer", issuer_id), ("areaIncharge", aic_id),
-                     ("closureReceiver", receiver_id), ("closureIssuer", issuer_id),
-                     ("closureAreaIncharge", aic_id)):
+    for key, role in SIGNATURE_ROLE.items():
         if (sigs_in.get(key) or {}).get("signed"):
             fallback = vf if not key.startswith("closure") else end_default
-            signatures[key] = {"name": names.get(uid), "userId": uid, "at": _iso(sig_at(key, fallback)),
+            signatures[key] = {"name": _person_text((sigs_in.get(key) or {}).get("writtenName")) or people[role]["name"],
+                               "userId": people[role]["userId"], "at": _iso(sig_at(key, fallback)),
                                "source": "PAPER", "writtenName": (sigs_in.get(key) or {}).get("writtenName"),
                                "department": _department_text((sigs_in.get(key) or {}).get("department"))}
     loto_sig = sigs_in.get("lotoConfirm") or {}
@@ -604,17 +663,18 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
         check = jsl_cwp.paper_closure_check(sigs_in, closure_items, has_loto=bool((rec.get("loto") or {}).get("rows")))
         if not check["complete"]:
             warnings.append("Recorded as closed although the paper is missing: " + "; ".join(check["missing"]) + ".")
-    data = {**rec, "originalValidTo": _iso(vt), "signatures": signatures,
+    data = {**rec, "originalValidTo": _iso(vt), "signatures": signatures, "people": people,
             "closure": {"receiverItems": closure_items} if closure_items else {}, "handover": handover}
     if late:
         data["lateSubmitted"] = {"by": user.id, "byName": by, "at": _iso(now)}
+    reader = body.get("scanMeta") if isinstance(body.get("scanMeta"), dict) else None
     db.add(PermitFormRecord(
         permitId=permit.id, formatCode=jsl_cwp.FORMAT_CODE, formatVersion=jsl_cwp.VERSION, source="PAPER_SCAN",
         paperSerialNo=(body.get("paperSerialNo") or None) and str(body.get("paperSerialNo"))[:60],
         unit=rec["unit"], areaInchargeId=aic_id, data=data, createdById=user.id,
         scanMeta={"warnings": warnings[:60], "stage": stage, "digitisedBy": user.id, "lateSubmitted": late,
-                  "digitisedAt": _iso(now),
-                  "reader": body.get("scanMeta") if isinstance(body.get("scanMeta"), dict) else None},
+                  "digitisedAt": _iso(now), "reader": reader,
+                  "manual": await _entered_by_hand(db, plant_id, body, reader)},
     ))
     await db.flush()
     await _add_gas_rows(db, permit, _gas_rows_for_db(rec), user.id)
@@ -649,12 +709,35 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
             "stageLabel": jsl_cwp.STAGE_LABEL[stage], "warnings": warnings, "lateSubmitted": late}
 
 
+async def _entered_by_hand(db: AsyncSession, plant_id: str, body: dict[str, Any],
+                           reader: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What was typed or corrected, against what the scan read (OCR Accuracy tab). None when the
+    caller did not say what was read. Never stops a permit from being recorded."""
+    from app.models.plant import Area  # noqa: PLC0415
+
+    as_read = body.get("asRead") if isinstance(body.get("asRead"), dict) else None
+    if as_read is None and (reader or {}).get("read") is not False:
+        return None
+    try:
+        areas = {str(a) for a in (body.get("areaId"), (as_read or {}).get("areaId")) if a}
+        rows = (await db.execute(select(Area.id, Area.name).where(Area.id.in_(areas), Area.plantId == plant_id))).all() \
+            if areas else []
+        return ocr_accuracy.compare(as_read, body, area_names={i: n for i, n in rows})
+    except (TypeError, ValueError, KeyError, AttributeError) as e:
+        log.warning("ptw ocr accuracy not recorded: %s", str(e)[:200])
+        return None
+
+
 async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs: dict[str, Any],
                              closure_items: dict[str, str], comment: str, user_id: str, *,
-                             issuer_id: str, aic_id: str, receiver_id: str) -> None:
+                             issuer_id: str | None, aic_id: str | None, receiver_id: str | None) -> None:
     """Bring the permit to `stage` (AREA_INCHARGE … CLOSED) as signed on the paper. Each step
     is written only if the permit has not passed it yet, so the same call positions a newly
-    digitised permit and closes one digitised earlier (close_from_paper)."""
+    digitised permit and closes one digitised earlier (close_from_paper).
+
+    A signatory with no user account has no id: the time is recorded, the "by" stays empty and no
+    PermitApproval row is written (those are users' approvals; putting the person who scanned the
+    paper there would say they approved it). Who signed is on the form record, as written."""
     def at(key: str) -> datetime:
         return parse_dt((sigs.get(key) or {}).get("at")) or _db(permit.validFrom)
 
@@ -664,7 +747,7 @@ async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs:
                                  .limit(1))).scalar_one_or_none() is not None
 
     issuer_at, aic_at = at("issuer"), at("areaIncharge")
-    if not await approved("ISSUER"):
+    if issuer_id and not await approved("ISSUER"):
         db.add(PermitApproval(permitId=permit.id, step="ISSUER", approverId=issuer_id, decision="APPROVED",
                               comments=comment, decidedAt=issuer_at))
     if permit.issuerApprovedAt is None:
@@ -675,7 +758,7 @@ async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs:
     if stage == "AREA_INCHARGE":
         permit.status = PermitStatus.SUBMITTED
         return
-    if not await approved(AREA_STEP):
+    if aic_id and not await approved(AREA_STEP):
         db.add(PermitApproval(permitId=permit.id, step=AREA_STEP, approverId=aic_id, decision="APPROVED",
                               comments=comment, decidedAt=aic_at))
     if permit.issuedAt is None:
@@ -720,7 +803,7 @@ async def _apply_paper_state(db: AsyncSession, permit: Permit, stage: str, sigs:
     if stage == "HANDBACK":
         return
     close_at = parse_dt((sigs.get("closureAreaIncharge") or {}).get("at")) or hb_at
-    if not await approved("CLOSURE"):
+    if aic_id and not await approved("CLOSURE"):
         db.add(PermitApproval(permitId=permit.id, step="CLOSURE", approverId=aic_id, decision="APPROVED",
                               comments=comment, decidedAt=close_at))
     permit.closedAt = close_at
@@ -820,15 +903,16 @@ async def close_from_paper(db: AsyncSession, user: User, permit: Permit, rec_row
                                 "A closure signature time is in the future. Check the dates and times read from the paper.")
 
     names = await _user_names(db, [permit.receiverId, permit.issuerId, rec_row.areaInchargeId, user.id])
-    who = {"receiver": permit.receiverId, "issuer": permit.issuerId, "areaIncharge": rec_row.areaInchargeId,
-           "closureReceiver": permit.receiverId, "closureIssuer": permit.issuerId,
-           "closureAreaIncharge": rec_row.areaInchargeId}
+    ids = {"receiver": permit.receiverId, "issuer": permit.issuerId, "areaIncharge": rec_row.areaInchargeId}
+    written = data.get("people") or {}
     for key, s in sigs.items():
         if key in have:  # on the paper record already, or given in the tool (shown from there)
             continue
-        uid = who[key]
+        role = SIGNATURE_ROLE[key]
+        uid = ids[role]
         fallback = _db(permit.validFrom) if not key.startswith("closure") else min(_db(permit.validTo), datetime.now(timezone.utc))
-        held[key] = {"name": names.get(uid or ""), "userId": uid, "at": _iso(parse_dt(s.get("at")) or fallback),
+        held[key] = {"name": _person_text(s.get("writtenName")) or (written.get(role) or {}).get("name") or names.get(uid or ""),
+                     "userId": uid, "at": _iso(parse_dt(s.get("at")) or fallback),
                      "source": "PAPER", "writtenName": s.get("writtenName")}
     by = names.get(user.id) or "a user"
     comment = f"Closed on paper; closed from the scanned closed paper permit by {by}."
@@ -839,7 +923,9 @@ async def close_from_paper(db: AsyncSession, user: User, permit: Permit, rec_row
                                "edited": [str(k)[:40] for k in (body.get("edited") or [])][:40]}
     rec_row.data = data
     await _apply_paper_state(db, permit, "CLOSED", held, items, comment, user.id,
-                             issuer_id=permit.issuerId, aic_id=rec_row.areaInchargeId or permit.issuerId,
+                             issuer_id=permit.issuerId,
+                             # A permit from before names were kept, with no Area In-charge: the issuer's.
+                             aic_id=rec_row.areaInchargeId or (None if written else permit.issuerId),
                              receiver_id=permit.receiverId)
     if permit.status == PermitStatus.CLOSED:
         permit.outcome = PermitOutcome.COMPLETED if check["outcome"] == "COMPLETED" else PermitOutcome.PARTIALLY_COMPLETED
@@ -935,11 +1021,10 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
     return {
         "format": rec_row.formatCode, "version": rec_row.formatVersion, "source": rec_row.source,
         "paperSerialNo": rec_row.paperSerialNo, "unit": rec_row.unit,
-        "people": {
-            "receiver": {"id": permit.receiverId, "name": names.get(permit.receiverId or "")},
-            "issuer": {"id": permit.issuerId, "name": names.get(permit.issuerId or "")},
-            "areaIncharge": {"id": rec_row.areaInchargeId, "name": names.get(rec_row.areaInchargeId or "")},
-        },
+        # Paper: the name as written; `id` only when that person has a user account.
+        "people": {key: {"id": uid, "name": ((data.get("people") or {}).get(key) or {}).get("name") or names.get(uid or "")}
+                   for key, uid in (("receiver", permit.receiverId), ("issuer", permit.issuerId),
+                                    ("areaIncharge", rec_row.areaInchargeId))},
         "digitisedBy": names.get(rec_row.createdById) if rec_row.source == "PAPER_SCAN" else None,
         "record": {**clean, "closure": data.get("closure") or {}, "originalValidTo": data.get("originalValidTo")},
         "signatures": sigs,
@@ -953,8 +1038,36 @@ async def record_view(db: AsyncSession, permit: Permit, rec_row: PermitFormRecor
         "closedFromPaper": data.get("closedFromPaper") if rec_row.source == "PAPER_SCAN" else None,
         "lateSubmitted": data.get("lateSubmitted") if rec_row.source == "PAPER_SCAN" else None,
         "paperClosable": rec_row.source == "PAPER_SCAN" and paper_closable(permit, rec_row) is None,
+        # How much of the scan was typed or corrected by hand (None: digitised before it was tracked).
+        "manualEntry": ocr_accuracy.stored(rec_row.scanMeta) if rec_row.source == "PAPER_SCAN" else None,
         "createdAt": _iso(rec_row.createdAt),
     }
+
+
+async def ocr_accuracy_view(db: AsyncSession, user: User, plant_id: str, days: int) -> dict[str, Any]:
+    """The OCR Accuracy tab: the plant's digitised permits of the last `days`, newest first. The
+    caller sees the same permits as in the register."""
+    from app.services.access_scope import build_record_scope  # noqa: PLC0415
+    from app.services.ptw_access import permit_party_clause  # noqa: PLC0415
+
+    if not await table_ready(db):
+        return {"days": days, "truncated": False, **ocr_accuracy.summarise([])}
+    limit = 500
+    scope = await build_record_scope(db, user.id, "PTW.READ")
+    stmt = (select(Permit.id, Permit.number, Permit.status, PermitFormRecord.paperSerialNo, PermitFormRecord.createdAt,
+                   PermitFormRecord.scanMeta, User.name)
+            .join(PermitFormRecord, PermitFormRecord.permitId == Permit.id)
+            .outerjoin(User, User.id == PermitFormRecord.createdById)
+            .where(Permit.plantId == plant_id, Permit.isDeleted.is_(False))
+            .where(PermitFormRecord.source == "PAPER_SCAN")
+            .where(PermitFormRecord.createdAt >= datetime.now(timezone.utc) - timedelta(days=days)))
+    stmt = scope.apply(stmt, Permit.plantId, owner=permit_party_clause(user.id),
+                       department_col=Permit.departmentId, owner_always=True)
+    rows = (await db.execute(stmt.order_by(PermitFormRecord.createdAt.desc()).limit(limit + 1))).all()
+    return {"days": days, "truncated": len(rows) > limit, **ocr_accuracy.summarise([
+        {"id": i, "number": number, "status": st.value, "paperSerialNo": serial, "createdAt": _db(created),
+         "digitisedBy": by, "manual": ocr_accuracy.stored(meta)}
+        for i, number, st, serial, created, meta, by in rows[:limit]])}
 
 
 # ── living sections ────────────────────────────────────────────────────────

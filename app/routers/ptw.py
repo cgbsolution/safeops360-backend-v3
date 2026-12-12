@@ -184,19 +184,22 @@ async def create_permit_record(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid plant")
 
     # The paper's receiver raised it; the person digitising it is recorded on
-    # the format record and the attached scan.
-    originator_id = payload.receiverId if opts.paper_import else user.id
+    # the format record and the attached scan. A receiver with no user account
+    # cannot own the record, so the person digitising it does.
+    originator_id = (payload.receiverId or user.id) if opts.paper_import else user.id
 
-    if payload.issuerId == payload.receiverId:
+    if payload.issuerId and payload.issuerId == payload.receiverId:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Issuer and receiver cannot be the same person.")
-    if payload.issuerId == originator_id:
+    # On paper the receiver/issuer check above says it all: an issuer may scan the paper in.
+    if not opts.paper_import and payload.issuerId == originator_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Originator cannot be their own issuer.")
 
-    issuer = await db.get(User, payload.issuerId)
-    receiver = await db.get(User, payload.receiverId)
-    if issuer is None:
+    # Only a paper import may name a signatory who is not a user (the name is on the form record).
+    issuer = await db.get(User, payload.issuerId) if payload.issuerId else None
+    receiver = await db.get(User, payload.receiverId) if payload.receiverId else None
+    if issuer is None and (payload.issuerId or not opts.paper_import):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid issuer")
-    if receiver is None:
+    if receiver is None and (payload.receiverId or not opts.paper_import):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid receiver")
 
     # Training competency check on receiver — uses the canonical
@@ -220,8 +223,9 @@ async def create_permit_record(
     # permit, not just the base type. Checking only `payload.type` would let an
     # uncertified holder take the hot-work half of a height + hot-work job.
     attached_hazards = [h.hazardType for h in payload.hazards]
-    for _type_code in competency_types_for(payload.type, attached_hazards):
-        comp = await check_competency_for_permit_type(db, payload.receiverId, _type_code)
+    # A paper receiver with no user account has no training record to check.
+    for _type_code in (competency_types_for(payload.type, attached_hazards) if receiver else []):
+        comp = await check_competency_for_permit_type(db, receiver.id, _type_code)
         if not comp.ok:
             msgs = [b.message for b in comp.blockers]
             if opts.paper_import:
