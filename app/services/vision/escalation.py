@@ -30,6 +30,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.models.vision import CANDIDATE_TERMINAL, VisionCandidate
+from app.services.plant_clock import PLANT_TZ_LABEL, plant_time
 from app.services.vision.templates import as_utc
 
 log = logging.getLogger("safeops360.vision.escalation")
@@ -152,7 +153,7 @@ async def _send(db: Any, cand: VisionCandidate, *, level: int, user_ids: list[st
         title = f"Escalated (level {level}): {rule_name} — {where}"
     body = (
         f"{cand.number}: {rule_name} seen by camera {camera_name or ''} in {where} at "
-        f"{as_utc(cand.firstSeenAt):%H:%M} UTC. Open the finding to see the keyframe and acknowledge it. "  # type: ignore[union-attr]
+        f"{plant_time(cand.firstSeenAt):%H:%M} {PLANT_TZ_LABEL}. Open the finding to see the keyframe and acknowledge it. "  # type: ignore[union-attr]
         f"{SUPPLEMENT_NOTICE}"
     )
     for uid in user_ids:

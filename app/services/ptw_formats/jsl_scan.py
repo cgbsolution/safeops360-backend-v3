@@ -27,7 +27,7 @@ import io
 import math
 import re
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.services import ptw_scan as base
@@ -108,6 +108,8 @@ Codes:
   are usually the same day.
 - A photo may come in horizontal strips (top / bottom half, or thirds) that overlap by a few lines. Read the strips
   of one photo together as one page: a row that shows in two strips is ONE row, so list it once.
+- One more image may show the upper left part of the first page enlarged. When the Date / Time line is in it, read
+  dateFrom, dateTo, timeFrom, timeTo and location from that image.
 
 Rules:
 - Transcribe only what is on the paper. Never invent, infer or complete a value. Blank = null (and not unreadable).
@@ -285,6 +287,8 @@ def clean_serial(v: Any) -> str | None:
     between digits becomes the digit when that makes the whole number digits. A number that
     really has letters ("HRD/1042", "T-901", "12B") is left as it is."""
     t = base._clean_str(v, 60)
+    if t and re.fullmatch(r"[0-9Oo]*[0-9][0-9Oo]*", t):  # only digits and the letter O: "O5OO" is 0500
+        return t.translate(_DIGIT_LOOKALIKE)
     if t and t[0] in "0123456789Oo" and t[-1] in "0123456789Oo" and sum(c.isdigit() for c in t) * 2 >= len(t):
         fixed = t.translate(_DIGIT_LOOKALIKE)
         if fixed.isdigit():
@@ -471,6 +475,65 @@ def _dmy(d: date) -> str:
     return d.strftime("%d/%m/%Y")
 
 
+# Handwritten digits that are read for one another.
+_LOOK_ALIKE = {frozenset(p) for p in ("12", "17", "27", "02", "06", "38", "35", "58", "56", "49", "14")}
+_SIGNED_BOXES = (("declaration", "receiver", "Permit Receiver"), ("declaration", "issuer", "Permit Issuer"),
+                 ("declaration", "areaIncharge", "Area In-charge"), ("closure", "receiver", "closure: Permit Receiver"),
+                 ("closure", "issuer", "closure: Permit Issuer"), ("closure", "areaIncharge", "closure: Area In-charge"))
+
+
+def _misread_digit(read: date, true: date) -> bool:
+    """Could `true` have been read as `read`? One digit differs, and it is a look-alike or
+    it moves the date by ten days or more (11 -> 21), which no permit of 8 hours does."""
+    diff = [(a, b) for a, b in zip(_dmy(read), _dmy(true)) if a != b]
+    return len(diff) == 1 and (abs((read - true).days) >= 10 or frozenset(diff[0]) in _LOOK_ALIKE)
+
+
+def settle_dates(front: dict[str, Any]) -> tuple[dict[str, str], str | None]:
+    """Correct a date whose one digit was misread, from the other dates on the same paper.
+
+    The permit is valid for 8 hours at most and is signed the day the work starts, so the dates on
+    one paper are the same day, or the next one on a night shift. The reader takes each date on its
+    own and can read 11/12 as 21/12 with full confidence (paper 0507, 2026-12-12: saved as
+    21 Dec although every signature said 11 Dec). When at least two signatures agree on a day and
+    another date is one misread digit away from it, that day is filled in. Nothing is changed
+    silently: returns ({field: note} for validFrom / validTo, one warning for the review or None)."""
+    boxes = [(front[part][who], label) for part, who, label in _SIGNED_BOXES]
+    boxes.append((front["lotoConfirm"], "LOTO"))
+    days = [d for box, _ in boxes if (d := _day(box.get("at")))]
+    if not days:
+        return {}, None
+    usual = max(sorted(set(days)), key=days.count)
+    if days.count(usual) < 2 or days.count(usual) * 2 <= len([d for d in days if d != usual + timedelta(days=1)]):
+        return {}, None
+
+    def settled(d: date | None) -> date | None:
+        if d is None or abs((d - usual).days) <= 1:
+            return None
+        return next((t for t in (usual, usual + timedelta(days=1)) if _misread_digit(d, t)), None)
+
+    notes: dict[str, str] = {}
+    changed: list[str] = []
+    for key, label in (("validFrom", "From"), ("validTo", "To")):
+        read = _day(front.get(key))
+        true = settled(read)
+        if read and true:
+            front[key] = true.isoformat() + front[key][10:]
+            notes[key] = (f"Read as {_dmy(read)}. The signatures on the paper say {_dmy(usual)}, so {_dmy(true)} is "
+                          "filled in. Check it against the paper.")
+            changed.append(f"{label} was read as {_dmy(read)}")
+    for box, label in boxes:
+        read = _day(box.get("at"))
+        true = settled(read)
+        if read and true:
+            box["at"] = true.isoformat() + box["at"][10:]
+            changed.append(f"the {label} signature was read as {_dmy(read)}")
+    if not changed:
+        return {}, None
+    return notes, (f"Date corrected to match the other dates on the paper ({_dmy(usual)}): " + "; ".join(changed)
+                   + ". Check it against the paper.")
+
+
 def date_doubts(front: dict[str, Any], today: str | None) -> tuple[dict[str, str], list[str]]:
     """Handwritten digits are the commonest misread (04 → 24, 12 → 17). The model reads
     them confidently, so check the dates against each other and against today.
@@ -504,6 +567,7 @@ def date_doubts(front: dict[str, Any], today: str | None) -> tuple[dict[str, str
 def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, today: str | None = None) -> dict[str, Any]:
     """Front + back + masters → what the review screen edits and import_paper takes.
     `today` (plant-local YYYY-MM-DD) lets the dates be sanity-checked."""
+    date_notes, date_fix = settle_dates(front)  # before anything takes a date from the form
     warnings: list[str] = list(front.get("warnings") or [])
     conf = front["conf"]
     unread = set(front.get("unreadable") or [])
@@ -537,6 +601,12 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     fields["workTypes"] = field("workTypes", front.get("workTypes"))
     doubts, date_warnings = date_doubts(front, today)
     warnings += date_warnings
+    doubts.update(date_notes)
+    for k in ("validFrom", "validTo"):  # shown as "On the paper: ..." beside the box: day first, like the paper
+        d, value = _day(fields[k]["value"]), fields[k]["value"]
+        fields[k]["text"] = None if k in date_notes or d is None else f"{_dmy(d)} {value[11:]}"
+    if date_fix:
+        warnings.insert(0, date_fix)
     for k, note in doubts.items():
         if fields[k]["status"] in ("ok", "low"):
             fields[k] = {**fields[k], "status": "low", "note": note}
@@ -691,6 +761,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         "unreadable": sorted(unread),
         "flagged": flagged,
         "warnings": warnings,
+        "dateCorrection": date_fix,
         "notes": front.get("notes"),
     }
 
@@ -750,6 +821,36 @@ def tile_photos(files: list[base.ScanFile], noun: str = "Photo") -> tuple[list[b
     return out, labels
 
 
+# The Date / Time line is the smallest handwriting on the form. In the strips its digits are so
+# small that 11/12/2026 on a PDF came back as 21/12/2026 on 6 of 7 papers (2026-12-12), and every
+# one was read right once this part of the page also went enlarged. Share of the page: left, top,
+# right, bottom; wide enough for a photo that is not cut exactly to the sheet.
+HEADER_BOX = (0.0, 0.06, 0.68, 0.32)
+
+
+def header_zoom(page: base.ScanFile) -> base.ScanFile | None:
+    """The date, time and location lines of the first page, enlarged. None for a page that is
+    not sent in strips (landscape, small or unreadable)."""
+    if not TILE_IMAGES:
+        return None
+    try:
+        from PIL import Image, ImageOps  # noqa: PLC0415
+
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(page.data))).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+    w, h = im.size
+    if h < 1.2 * w or h < 900:
+        return None
+    left, top, right, bottom = HEADER_BOX
+    t = im.crop((int(w * left), int(h * top), int(w * right), int(h * bottom)))
+    sc = min(2.0, math.sqrt(TILE_PIXELS / (t.width * t.height)), 1568 / max(t.size))
+    t = t.resize((max(1, round(t.width * sc)), max(1, round(t.height * sc))), Image.LANCZOS)
+    buf = io.BytesIO()
+    t.save(buf, "JPEG", quality=90)
+    return base.ScanFile(f"{page.name} (date line)", "image/jpeg", buf.getvalue())
+
+
 # ── PDF → page images ──────────────────────────────────────────────────────
 # Sent as a document, a PDF page reaches the model as one small image (and a typed
 # text layer, if any, that carries no ticks): S12 "NA" came back "NO", signatories
@@ -802,22 +903,31 @@ def _render(pdfium, f: base.ScanFile) -> list[base.ScanFile] | None:  # noqa: AN
         pdf.close()
 
 
-def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool]:
-    """→ (images or the PDF to send, labels, rendered-from-PDF)."""
+def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool, base.ScanFile | None]:
+    """→ (images or the PDF to send, labels, rendered-from-PDF, the first page's date line enlarged)."""
     if files and files[0].media_type == "application/pdf" and TILE_IMAGES:
         pages = render_pdf(files[0])
         if pages:
             out, labels = tile_photos(pages, noun="Page")
-            return out, labels, True
-        return files, [], False
+            return out, labels, True, header_zoom(pages[0])
+        return files, [], False, None
     out, labels = tile_photos(files)
-    return out, labels, False
+    return out, labels, False, header_zoom(files[0]) if files and labels else None
+
+
+def _with_zoom(files: list[base.ScanFile], labels: list[str],
+               zoom: base.ScanFile | None) -> tuple[list[base.ScanFile], list[str]]:
+    """What the front is read from: the page strips, then the enlarged date line."""
+    if zoom is None:
+        return files, labels
+    return [*files, zoom], [*labels, "First page, its upper left part enlarged:"]
 
 
 async def read_front(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, str]:
     """The front only (declaration and closure): enough to close a paper permit from the
     closed paper, at half the cost of reading both sides."""
-    files, labels, rendered = await asyncio.to_thread(prepare, files)
+    files, labels, rendered, zoom = await asyncio.to_thread(prepare, files)
+    files, labels = _with_zoom(files, labels, zoom)
     raw, method = await base.extract(files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
                                      max_tokens=MAX_TOKENS_FRONT, label="jsl closure scan", labels=labels,
                                      timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
@@ -827,9 +937,10 @@ async def read_front(files: list[base.ScanFile], *, today: str, plant_name: str 
 async def read_permit(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, dict, str]:
     """Both calls in parallel. The front is required; a failed back read
     degrades to 'back side not read' rather than failing the scan."""
-    files, labels, rendered = await asyncio.to_thread(prepare, files)
-    front_task = base.extract(files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
-                              max_tokens=MAX_TOKENS_FRONT, label="jsl scan front", labels=labels,
+    files, labels, rendered, zoom = await asyncio.to_thread(prepare, files)
+    front_files, front_labels = _with_zoom(files, labels, zoom)
+    front_task = base.extract(front_files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
+                              max_tokens=MAX_TOKENS_FRONT, label="jsl scan front", labels=front_labels,
                               timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
     back_task = base.extract(files, today=today, plant_name=plant_name, system=BACK_SYSTEM,
                              max_tokens=MAX_TOKENS_BACK, label="jsl scan back", labels=labels,

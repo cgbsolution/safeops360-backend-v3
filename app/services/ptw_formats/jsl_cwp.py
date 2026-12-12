@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 FORMAT_CODE = "JSL_CWP"
@@ -1038,6 +1038,37 @@ def validity_issue(valid_to: datetime | None, now: datetime, *, stage: str = "DI
     if stage == "ACTIVE" and left_min <= 0:
         return Issue("workDescription", f"This permit's validity ended on {when}. It is recorded as issued on paper "
                                         "and shows as expired until it is closed from the paper.", "warning")
+    return None
+
+
+def paper_dates_issue(valid_from: datetime | None, signatures: dict[str, Any] | None) -> Issue | None:
+    """Do the dates on a paper permit fit each other? Closed on a day before it starts cannot be:
+    one of the dates was misread, so it is not recorded until that is corrected. Signed more than a
+    day away from the start is unusual and only pointed out. Signature times are plant-local text."""
+    if valid_from is None:
+        return None
+    start = (valid_from.astimezone(LOCAL_TZ) if valid_from.tzinfo else valid_from).date()
+
+    def days(keys: tuple[tuple[str, str], ...]) -> list[date]:
+        out = []
+        for key, _label in keys:
+            s = (signatures or {}).get(key)
+            try:
+                out.append(date.fromisoformat(str((s or {}).get("at") or "")[:10]))
+            except (ValueError, AttributeError):
+                continue
+        return out
+
+    closed, signed = days(CLOSURE_SIGNATURE_KEYS), days(DECLARATION_KEYS)
+    if closed and max(closed) < start:
+        return Issue("workDescription", f"The permit starts on {start:%d/%m/%Y} but is signed as closed on "
+                                        f"{max(closed):%d/%m/%Y}. One of these dates was read wrongly: correct it from "
+                                        "the paper.", blocking=True)
+    if signed:
+        usual = max(sorted(set(signed)), key=signed.count)
+        if abs((start - usual).days) > 1:
+            return Issue("workDescription", f"The permit starts on {start:%d/%m/%Y} but is signed on {usual:%d/%m/%Y}. "
+                                            "Check both dates against the paper.", "warning")
     return None
 
 

@@ -219,7 +219,7 @@ async def test_paper_state_without_accounts_writes_no_approval():
 
 
 @pytest.mark.parametrize(("read", "kept"), [
-    ("0S08", "0508"), ("05O8", "0508"), ("O508", "0508"), ("0508", "0508"), ("1B2", "182"),
+    ("0S08", "0508"), ("05O8", "0508"), ("O508", "0508"), ("O5OO", "0500"), ("O5O5", "0505"), ("0508", "0508"), ("1B2", "182"),
     ("HRD/1042", "HRD/1042"), ("T-901", "T-901"), ("12B", "12B"), ("S508", "S508"), ("0457-5iex", "0457-5iex"), ("", None), (None, None),
 ])
 def test_a_digit_misread_as_a_letter_in_the_paper_number(read, kept):

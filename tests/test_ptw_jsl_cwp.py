@@ -635,6 +635,39 @@ def test_tile_photos_sends_overlapping_strips_under_the_token_cap():
     assert jsl_scan.tile_photos([junk]) == ([junk], ["Photo 1 of 1:"])
 
 
+def test_the_date_line_also_goes_enlarged_and_only_to_the_front_reading(monkeypatch):
+    """11/12/2026 on a PDF was read as 21/12/2026 until this part of the page went larger."""
+    from PIL import Image
+    import asyncio
+    import io
+
+    page = base.ScanFile("front.jpg", "image/jpeg", _jpeg(1697, 2400))
+    back = base.ScanFile("back.jpg", "image/jpeg", _jpeg(1697, 2400))
+    z = jsl_scan.header_zoom(page)
+    w, h = Image.open(io.BytesIO(z.data)).size
+    assert w * h <= jsl_scan.TILE_PIXELS * 1.01 and max(w, h) <= 1568
+    strip = jsl_scan.tile_photos([page])[0][0]
+    strip_scale = Image.open(io.BytesIO(strip.data)).size[0] / 1697
+    left, _, right, _ = jsl_scan.HEADER_BOX
+    assert w / (1697 * (right - left)) > 1.4 * strip_scale  # the digits really are larger
+    # A landscape or unreadable page has no such part.
+    assert jsl_scan.header_zoom(base.ScanFile("w.jpg", "image/jpeg", _jpeg(2400, 1697))) is None
+    assert jsl_scan.header_zoom(base.ScanFile("x.jpg", "image/jpeg", b"not an image")) is None
+
+    sent = {}
+
+    async def fake(files, *, system, labels, **_):
+        sent["front" if system == jsl_scan.FRONT_SYSTEM else "back"] = (len(files), labels)
+        return {}, "vision"
+
+    monkeypatch.setattr(base, "extract", fake)
+    asyncio.run(jsl_scan.read_permit([page, back], today="2026-12-12", plant_name="JSL"))
+    assert sent["front"][0] == 7 == len(sent["front"][1]) and "enlarged" in sent["front"][1][-1]
+    assert sent["back"][0] == 6 == len(sent["back"][1])
+    asyncio.run(jsl_scan.read_front([page], today="2026-12-12", plant_name="JSL"))
+    assert sent["front"][0] == 4
+
+
 def test_pdf_pages_are_rendered_and_tiled():
     pytest.importorskip("pypdfium2")
     from fpdf import FPDF
@@ -645,12 +678,13 @@ def test_pdf_pages_are_rendered_and_tiled():
         pdf.set_font("helvetica", size=12)
         pdf.cell(text="COMMON WORK PERMIT")
     data = bytes(pdf.output())
-    files, labels, rendered = jsl_scan.prepare([base.ScanFile("p.pdf", "application/pdf", data)])
+    files, labels, rendered, zoom = jsl_scan.prepare([base.ScanFile("p.pdf", "application/pdf", data)])
     assert rendered and len(files) == 6 and labels[0] == "Page 1 of 2, top third:"
     assert all(f.media_type == "image/jpeg" for f in files)
+    assert zoom is not None and zoom.media_type == "image/jpeg"
     # Not a PDF it can open: the document path takes it, as before.
     bad = base.ScanFile("bad.pdf", "application/pdf", b"%PDF-1.4 broken")
-    assert jsl_scan.prepare([bad]) == ([bad], [], False)
+    assert jsl_scan.prepare([bad]) == ([bad], [], False, None)
 
 
 def test_pdf_with_too_many_pages_is_refused_with_a_clear_message():
@@ -1191,3 +1225,80 @@ def test_a_location_no_area_matches_goes_under_location_not_specified():
     assert r["areaId"] is None and r["fields"]["area"]["value"] is None
     assert r["fields"]["area"]["status"] == "low"   # not blocking: flagged for a check
     assert jsl_scan.NOT_SPECIFIED in r["fields"]["area"]["note"]
+
+
+# ── a misread date is settled from the other dates on the paper (0507, 2026-12-12) ──
+def _dated(frm: str, to: str | None, *, signed: str = "11/12/2026", closed: str | None = "11/12/2026") -> dict:
+    who = ("receiver", "issuer", "areaIncharge")
+    return _front_raw(
+        dateFrom={"v": frm, "c": 0.85}, dateTo={"v": to, "c": 0.85},
+        timeFrom={"v": "12:30", "c": 0.85}, timeTo={"v": "17:30", "c": 0.85},
+        declaration={k: {"name": f"N {k}", "signed": True, "at": f"{signed} 12:1{i}"} for i, k in enumerate(who)},
+        closure={"items": {}, **({k: {"name": f"N {k}", "signed": True, "at": f"{closed} 12:5{i}"}
+                                  for i, k in enumerate(who)} if closed else {})})
+
+
+def _reviewed(raw: dict, today: str = "2026-12-12") -> dict:
+    return jsl_scan.build_review(jsl_scan.normalise_front(raw), jsl_scan.normalise_back({}), _masters(), today=today)
+
+
+def test_misread_start_date_is_corrected_from_the_signatures():
+    r = _reviewed(_dated("21/12/2026", "21/12/2026"))
+    assert r["validFrom"] == "2026-12-11T12:30" and r["validTo"] == "2026-12-11T17:30"
+    # Never silent: both fields are flagged and the review says what was changed.
+    assert r["fields"]["validFrom"]["value"] == "2026-12-11T12:30"
+    assert r["fields"]["validFrom"]["status"] == "low" and "Read as 21/12/2026" in r["fields"]["validFrom"]["note"]
+    assert r["fields"]["validTo"]["status"] == "low" and r["fields"]["validTo"]["text"] is None
+    assert r["warnings"][0].startswith("Date corrected") and r["dateCorrection"] == r["warnings"][0]
+    # The gas reading takes the corrected day too.
+    assert r["record"]["gasLog"][0]["at"] == "2026-12-11T08:45"
+
+
+def test_only_the_end_date_misread():
+    r = _reviewed(_dated("11/12/2026", "17/12/2026", closed=None))
+    assert r["validFrom"] == "2026-12-11T12:30" and r["validTo"] == "2026-12-11T17:30"
+
+
+def test_night_shift_end_date_goes_to_the_next_day():
+    raw = _dated("21/12/2026", "22/12/2026", closed="12/12/2026")
+    raw["timeFrom"], raw["timeTo"] = {"v": "22:00", "c": 0.9}, {"v": "06:00", "c": 0.9}
+    r = _reviewed(raw)
+    assert r["validFrom"] == "2026-12-11T22:00" and r["validTo"] == "2026-12-12T06:00"
+
+
+def test_one_misread_signature_date_is_corrected():
+    raw = _dated("11/12/2026", "11/12/2026")
+    raw["closure"]["issuer"]["at"] = "21/12/2026 12:52"
+    r = _reviewed(raw)
+    assert r["signatures"]["closureIssuer"]["at"] == "2026-12-11T12:52"
+    assert "closure: Permit Issuer signature was read as 21/12/2026" in r["warnings"][0]
+
+
+def test_dates_that_agree_or_are_really_different_are_left_alone():
+    r = _reviewed(_dated("11/12/2026", "11/12/2026"))
+    assert r["dateCorrection"] is None and r["fields"]["validFrom"]["status"] == "ok"
+    assert r["fields"]["validFrom"]["text"] == "11/12/2026 12:30"
+    # Signed the evening before: not a misread.
+    r = _reviewed(_dated("12/12/2026", "12/12/2026", closed=None))
+    assert r["dateCorrection"] is None and r["validFrom"] == "2026-12-12T12:30"
+    # Two digits apart: pointed out, not changed.
+    r = _reviewed(_dated("25/12/2026", "25/12/2026", closed=None))
+    assert r["validFrom"] == "2026-12-25T12:30" and r["fields"]["validFrom"]["status"] == "low"
+    # One signature is not enough to overrule the date line.
+    raw = _dated("21/12/2026", "21/12/2026", closed=None)
+    raw["declaration"] = {"receiver": {"name": "A", "signed": True, "at": "11/12/2026 12:10"}}
+    assert _reviewed(raw)["validFrom"] == "2026-12-21T12:30"
+
+
+def test_a_permit_cannot_start_after_it_was_closed():
+    sig = {"closureReceiver": {"signed": True, "at": "2026-12-11T12:50"}}
+    start = datetime(2026, 12, 21, 12, 30, tzinfo=IST)
+    issue = jsl_cwp.paper_dates_issue(start, sig)
+    assert issue.blocking and "21/12/2026" in issue.message and "11/12/2026" in issue.message
+    assert jsl_cwp.paper_dates_issue(datetime(2026, 12, 11, 12, 30, tzinfo=IST), sig) is None
+    # The stored time is UTC: 01:00 IST on the 11th is still the 11th.
+    assert jsl_cwp.paper_dates_issue(datetime(2026, 12, 10, 19, 30, tzinfo=timezone.utc), sig) is None
+    # Signed long before the start: pointed out only.
+    far = jsl_cwp.paper_dates_issue(start, {"receiver": {"signed": True, "at": "2026-12-11T12:10"}})
+    assert far.severity == "warning" and not far.blocking
+    assert jsl_cwp.paper_dates_issue(None, sig) is None and jsl_cwp.paper_dates_issue(start, {}) is None

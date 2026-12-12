@@ -28,6 +28,7 @@ from app.models.permit import Permit
 from app.models.scr import RegisterEntry, RegisterMaster
 from app.models.training import TrainingCertificate, TrainingProgram
 from app.models.user import User
+from app.services.plant_clock import plant_time
 
 _INSPECTORATE = "Chief Inspector of Factories"
 _FM = "Factory Manager"
@@ -76,7 +77,7 @@ def _ev(v: Any) -> str:
 
 
 def _d(dt: datetime | None) -> str | None:
-    return dt.date().isoformat() if dt else None
+    return plant_time(dt).date().isoformat() if dt else None
 
 
 def _inspection_register(category: str | None) -> str:
@@ -165,7 +166,7 @@ async def sync_all(db: AsyncSession, *, plant_id: str, actor: str = "SYSTEM") ->
         typ = _ev(i.type)
         fields = {
             "srNo": seq, "injuredPersonName": users.get(i.reporterId, "—"), "department": dept.get(i.departmentId, "—"),
-            "dateOfAccident": _d(when), "timeOfAccident": when.strftime("%H:%M") if when else None,
+            "dateOfAccident": _d(when), "timeOfAccident": plant_time(when).strftime("%H:%M") if when else None,
             "natureOfInjury": _NATURE_LABEL.get(typ, typ), "causeOfAccident": i.rootCauseSummary or "Under investigation",
             "location": i.specificLocation or i.location or "—", "daysLost": int(i.lostDays or 0),
             "reportableToInspectorate": typ in _NOTIFIABLE, "investigationReference": i.number,

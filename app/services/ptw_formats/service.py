@@ -592,6 +592,12 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
                             {"message": vi.message, "issues": [vi.as_dict(), *(i.as_dict() for i in issues)]})
     if vi:
         issues.insert(0, vi)
+    di = jsl_cwp.paper_dates_issue(vf, sigs_in)
+    if di and di.blocking:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            {"message": di.message, "issues": [di.as_dict(), *(i.as_dict() for i in issues)]})
+    if di:
+        issues.insert(0, di)
     if len((body.get("workDescription") or "").strip()) < 10:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The work description needs at least 10 characters.")
     if _serial_key(body.get("paperSerialNo")) is None:  # without it the duplicate check cannot work
@@ -852,7 +858,7 @@ def closure_review(permit: Permit, rec_row: PermitFormRecord, review: dict[str, 
     items = {k: v for k, v in (review.get("closure") or {}).get("items", {}).items()}
     has_loto = bool((data.get("loto") or {}).get("rows"))
     check = jsl_cwp.paper_closure_check(sigs, items, has_loto=has_loto, version=rec_row.formatVersion)
-    warnings = []
+    warnings = [review["dateCorrection"]] if review.get("dateCorrection") else []
     read_serial = review.get("paperSerialNo")
     if rec_row.paperSerialNo and read_serial and not _same_serial(read_serial, rec_row.paperSerialNo):
         warnings.append(f"This scan is paper permit no. {read_serial}, but this permit was digitised from no. "

@@ -47,6 +47,7 @@ from app.models.observation_sla import (
     ObservationWorkerInvolved,
 )
 from app.models.user import User
+from app.services.plant_clock import PLANT_TZ_LABEL, plant_time
 
 # Severities that qualify. HIGH and CRITICAL only — Medium/Low unsafe acts do
 # not flag anyone, deliberately (spec §2.3/§2.4: preserve the reporting culture).
@@ -487,7 +488,7 @@ async def notify_review_required(
                 body=(
                     f"{names} flagged for safety review following {obs.number}. "
                     f"{derosters[0].flaggedReason}. "
-                    f"Confirm or overrule by {derosters[0].reviewDueAt:%d %b %Y %H:%M} UTC."
+                    f"Confirm or overrule by {plant_time(derosters[0].reviewDueAt):%d %b %Y %H:%M} {PLANT_TZ_LABEL}."
                 ),
                 severity="CRITICAL",
                 entity_type="OBSERVATION",
@@ -942,7 +943,7 @@ async def sync_daily_brief_cards(db: AsyncSession) -> dict:
         title = f"Safety review {'overdue' if overdue else 'awaiting decision'} — {name or 'flagged worker'}"
         body = (
             f"{d.flaggedReason} on {obs.number if obs else d.observationId}. "
-            f"{'Review SLA passed ' + str(int((now - d.reviewDueAt).total_seconds() // 3600)) + 'h ago.' if overdue else 'Due ' + d.reviewDueAt.strftime('%d %b %H:%M') + ' UTC.'} "
+            f"{'Review SLA passed ' + str(int((now - d.reviewDueAt).total_seconds() // 3600)) + 'h ago.' if overdue else 'Due ' + plant_time(d.reviewDueAt).strftime('%d %b %H:%M') + ' ' + PLANT_TZ_LABEL + '.'} "
             "The worker is on hold for new work assignment until a decision is made."
         )
         link = f"/observations/{d.observationId}#deroster"

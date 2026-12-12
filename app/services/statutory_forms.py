@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.incident import Incident, IncidentPerson
 from app.models.incident_intel import StatutoryFormInstance, StatutoryTemplate
 from app.models.plant import Plant
+from app.services.plant_clock import plant_time
 
 _SEV_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 
@@ -117,7 +118,7 @@ async def _field_data(db: AsyncSession, incident: Incident, form_type: str) -> d
 
     def occurred() -> str:
         d = incident.occurredAt or incident.date
-        return d.strftime("%Y-%m-%d %H:%M") if d else "—"
+        return plant_time(d).strftime("%Y-%m-%d %H:%M") if d else "—"
 
     fields: dict[str, Any] = {
         "Incident Number": incident.number,
@@ -237,7 +238,7 @@ async def generate_form(
     file_name = f"{form_type}_{incident.number}_v{version}.pdf"
     meta = {
         "jurisdiction": jurisdiction, "version": version,
-        "incidentNumber": incident.number, "generatedAt": _now().strftime("%Y-%m-%d %H:%M"),
+        "incidentNumber": incident.number, "generatedAt": plant_time(_now()).strftime("%Y-%m-%d %H:%M"),
     }
     pdf_bytes = render_form_pdf(form_type, title, fields, meta)
 
