@@ -84,6 +84,7 @@ def _single_fields(src: dict[str, Any], area_names: dict[str, str]) -> dict[str,
         return t[:16].replace("T", " ") if t else None
 
     put("serialNo", "Header", "PTW serial no.", src.get("paperSerialNo"))
+    put("docDate", "Header", "Date at the top of the paper", rec.get("docDate"))
     put("unit", "Header", "Unit", rec.get("unit"))
     put("shift", "Header", "Shift", rec.get("shift"))
     for w in rec.get("workTypes") or []:

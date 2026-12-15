@@ -62,6 +62,7 @@ Respond with ONLY one JSON object, no prose:
   "isPermit": true,
   "printedCheck13": "<the first eight PRINTED words of safety check line 13>",
   "serialNo": {{"v": "<PTW Serial No. as written or null>", "c": 0.0}},
+  "docDate": {{"v": "DD/MM/YYYY or null", "c": 0.0}},
   "unit": {{"v": "HRD|CRD|null", "c": 0.0}},
   "workTypes": {{"v": ["<codes ticked>"], "c": 0.0}},
   "otherWorkType": {{"v": "<text after Other: or null>", "c": 0.0}},
@@ -103,13 +104,17 @@ Codes:
 - persons: one entry per filled row of PERSONS ON THE JOB (rows 1-5 left, 6-10 right). signed = a mark in that row's
   Sign box. htFit = the "Yes" box under Height Fitness is ticked (the "NA" box or a blank = false).
 - handover: the rows under PERMIT HANDOVER / EXTENSION; receiverSigned / issuerSigned = a mark in that Sign box.
-- Dates on this form are day-first. Times as written, converted to 24 h. Read every digit of a date on its own
-  (0 and 2, 1 and 7, 3 and 8 look alike in handwriting); the header, declaration and gas-log dates of one permit
-  are usually the same day.
+- docDate: the date handwritten after "Date:-" in the box at the top right of the page, under Doc. No. and Rev. No.
+- Dates on this form are day-first. Times as written, converted to 24 h. Read every date from its own place on
+  the paper, digit by digit, and never copy or adjust one date to agree with another: the dates are compared
+  afterwards, so a date read on its own is what is wanted even when it differs. 0 and 2, 1 and 7, 3 and 8 look
+  alike in handwriting. A 1 written close to the next digit, or touching a printed line or box border, is still
+  a 1: 14/12 is not 04/12.
 - A photo may come in horizontal strips (top / bottom half, or thirds) that overlap by a few lines. Read the strips
   of one photo together as one page: a row that shows in two strips is ONE row, so list it once.
 - One more image may show the upper left part of the first page enlarged. When the Date / Time line is in it, read
   dateFrom, dateTo, timeFrom, timeTo and location from that image.
+- Another image may show the top right corner of the first page enlarged: read docDate from it.
 
 Rules:
 - Transcribe only what is on the paper. Never invent, infer or complete a value. Blank = null (and not unreadable).
@@ -310,6 +315,7 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
         return v
 
     out["serialNo"] = take("serialNo", clean_serial)
+    out["docDate"] = take("docDate", _date)
     out["unit"] = take("unit", lambda v: (base._clean_str(v, 4) or "").upper() or None)
     wt_raw, conf["workTypes"] = _fv(data.get("workTypes"))
     out["workTypes"] = jsl_cwp.clean_work_types(wt_raw)
@@ -476,7 +482,7 @@ def _dmy(d: date) -> str:
 
 
 # Handwritten digits that are read for one another.
-_LOOK_ALIKE = {frozenset(p) for p in ("12", "17", "27", "02", "06", "38", "35", "58", "56", "49", "14")}
+_LOOK_ALIKE = {frozenset(p) for p in ("12", "17", "27", "02", "06", "38", "35", "58", "56", "49", "14", "01")}
 _SIGNED_BOXES = (("declaration", "receiver", "Permit Receiver"), ("declaration", "issuer", "Permit Issuer"),
                  ("declaration", "areaIncharge", "Area In-charge"), ("closure", "receiver", "closure: Permit Receiver"),
                  ("closure", "issuer", "closure: Permit Issuer"), ("closure", "areaIncharge", "closure: Area In-charge"))
@@ -553,6 +559,8 @@ def date_doubts(front: dict[str, Any], today: str | None) -> tuple[dict[str, str
             notes["validFrom"] = f"Check the date: {_dmy(vf)} is in the future."
         if "validFrom" not in notes and now and (now - vf).days > 60:
             notes["validFrom"] = f"Check the date: {_dmy(vf)} is more than two months ago."
+        if "validFrom" not in notes and now and (now - vf).days > 3:
+            notes["validFrom"] = f"Check the date: {_dmy(vf)} is {(now - vf).days} days before today."
     if vt and vf and (vt - vf).days > 1:
         notes["validTo"] = f"Check the date: the permit would end {(vt - vf).days} days after it starts."
     elif vt and "validFrom" in notes and vt == vf:
@@ -580,6 +588,12 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     fields: dict[str, Any] = {}
     for k in ("serialNo", "unit", "shift", "location", "workDescription", "validFrom", "validTo", "otherWorkType"):
         fields[k] = field(k, front.get(k))
+    doc_day = _day(front.get("docDate"))
+    fields["docDate"] = field("docDate", front.get("docDate"), text=_dmy(doc_day) if doc_day else None)
+    # A JSL paper number is digits; letters in it are a misread ("2 Sug" for 12546, 2026-12-15).
+    if front.get("serialNo") and re.search(r"[A-Za-z]", front["serialNo"]) and fields["serialNo"]["status"] in ("ok", "low"):
+        fields["serialNo"] = {**fields["serialNo"], "status": "low",
+                              "note": "The paper number was read with letters in it. Check it against the paper."}
 
     # Department and contractor / agency: as written, linked to the plant's masters on a near-exact name.
     def linked(key: str, options: list[tuple[str, str]], threshold: float, what: str) -> str | None:
@@ -607,8 +621,17 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         fields[k]["text"] = None if k in date_notes or d is None else f"{_dmy(d)} {value[11:]}"
     if date_fix:
         warnings.insert(0, date_fix)
+    # The header Date is never corrected from the other dates: when every date on the page was
+    # misread the same way, it is the one that shows it (paper 12546: 14/12 read as 04/12 throughout).
+    start = _day(front.get("validFrom"))
+    if doc_day and start and abs((start - doc_day).days) > 1:
+        msg = (f"The Date at the top of the paper was read as {_dmy(doc_day)}, but the permit's From date as "
+               f"{_dmy(start)}. One of them is misread: check both against the paper.")
+        warnings.insert(0, msg)
+        doubts["validFrom"] = msg
+        doubts["docDate"] = msg
     for k, note in doubts.items():
-        if fields[k]["status"] in ("ok", "low"):
+        if k in fields and fields[k]["status"] in ("ok", "low"):
             fields[k] = {**fields[k], "status": "low", "note": note}
 
     # Area: the written location against the plant's areas. A near-exact name is a match; else the
@@ -696,6 +719,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         "backSide": back_side,
         "otherPrecautions": back.get("otherPrecautions"),
         "allBlocksCompleted": bool(back.get("allBlocksCompleted")) if back.get("present") else None,
+        "docDate": front.get("docDate"),
     }
 
     signatures = {
@@ -826,11 +850,15 @@ def tile_photos(files: list[base.ScanFile], noun: str = "Photo") -> tuple[list[b
 # one was read right once this part of the page also went enlarged. Share of the page: left, top,
 # right, bottom; wide enough for a photo that is not cut exactly to the sheet.
 HEADER_BOX = (0.0, 0.06, 0.68, 0.32)
+# The "Date:-" box at the top right, enlarged on its own: it is the one date written apart from the
+# others, so it is read as an independent check on them.
+DOC_DATE_BOX = (0.52, 0.0, 1.0, 0.11)
 
 
-def header_zoom(page: base.ScanFile) -> base.ScanFile | None:
-    """The date, time and location lines of the first page, enlarged. None for a page that is
-    not sent in strips (landscape, small or unreadable)."""
+def header_zoom(page: base.ScanFile, box: tuple[float, float, float, float] = HEADER_BOX,
+                name: str = "date line") -> base.ScanFile | None:
+    """The date, time and location lines of the first page (or `box`), enlarged. None for a
+    page that is not sent in strips (landscape, small or unreadable)."""
     if not TILE_IMAGES:
         return None
     try:
@@ -842,13 +870,17 @@ def header_zoom(page: base.ScanFile) -> base.ScanFile | None:
     w, h = im.size
     if h < 1.2 * w or h < 900:
         return None
-    left, top, right, bottom = HEADER_BOX
+    left, top, right, bottom = box
     t = im.crop((int(w * left), int(h * top), int(w * right), int(h * bottom)))
     sc = min(2.0, math.sqrt(TILE_PIXELS / (t.width * t.height)), 1568 / max(t.size))
     t = t.resize((max(1, round(t.width * sc)), max(1, round(t.height * sc))), Image.LANCZOS)
     buf = io.BytesIO()
     t.save(buf, "JPEG", quality=90)
-    return base.ScanFile(f"{page.name} (date line)", "image/jpeg", buf.getvalue())
+    return base.ScanFile(f"{page.name} ({name})", "image/jpeg", buf.getvalue())
+
+
+def doc_date_zoom(page: base.ScanFile) -> base.ScanFile | None:
+    return header_zoom(page, DOC_DATE_BOX, "header date")
 
 
 # ── PDF → page images ──────────────────────────────────────────────────────
@@ -903,24 +935,33 @@ def _render(pdfium, f: base.ScanFile) -> list[base.ScanFile] | None:  # noqa: AN
         pdf.close()
 
 
-def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool, base.ScanFile | None]:
-    """→ (images or the PDF to send, labels, rendered-from-PDF, the first page's date line enlarged)."""
+Zooms = list[tuple[str, base.ScanFile]]
+
+
+def _zooms(page: base.ScanFile) -> Zooms:
+    out = []
+    for label, z in (("First page, its upper left part enlarged:", header_zoom(page)),
+                     ("First page, its top right corner enlarged:", doc_date_zoom(page))):
+        if z is not None:
+            out.append((label, z))
+    return out
+
+
+def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool, Zooms]:
+    """→ (images or the PDF to send, labels, rendered-from-PDF, enlarged parts of the first page)."""
     if files and files[0].media_type == "application/pdf" and TILE_IMAGES:
         pages = render_pdf(files[0])
         if pages:
             out, labels = tile_photos(pages, noun="Page")
-            return out, labels, True, header_zoom(pages[0])
-        return files, [], False, None
+            return out, labels, True, _zooms(pages[0])
+        return files, [], False, []
     out, labels = tile_photos(files)
-    return out, labels, False, header_zoom(files[0]) if files and labels else None
+    return out, labels, False, _zooms(files[0]) if files and labels else []
 
 
-def _with_zoom(files: list[base.ScanFile], labels: list[str],
-               zoom: base.ScanFile | None) -> tuple[list[base.ScanFile], list[str]]:
-    """What the front is read from: the page strips, then the enlarged date line."""
-    if zoom is None:
-        return files, labels
-    return [*files, zoom], [*labels, "First page, its upper left part enlarged:"]
+def _with_zoom(files: list[base.ScanFile], labels: list[str], zooms: Zooms) -> tuple[list[base.ScanFile], list[str]]:
+    """What the front is read from: the page strips, then the enlarged parts."""
+    return [*files, *(z for _, z in zooms)], [*labels, *(label for label, _ in zooms)]
 
 
 async def read_front(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, str]:

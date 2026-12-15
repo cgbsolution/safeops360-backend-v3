@@ -830,7 +830,16 @@ def clean_record(raw: dict[str, Any] | None, version: int | None = None) -> dict
         "otherPrecautions": _s(r.get("otherPrecautions"), 2000),
         # The "All applicable blocks completed" tick under the back side (paper).
         "allBlocksCompleted": completed if isinstance(completed, bool) else None,
+        # Paper only: the "Date:-" written at the top right of the paper (YYYY-MM-DD).
+        "docDate": _iso_day(r.get("docDate")),
     }
+
+
+def _iso_day(v: Any) -> str | None:
+    try:
+        return date.fromisoformat(str(v)[:10]).isoformat() if v else None
+    except ValueError:
+        return None
 
 
 # ── the checks a record must pass ──────────────────────────────────────────
@@ -842,11 +851,15 @@ class Issue:
     # A paper permit signed past the issuer gets the form's errors as warnings; a
     # blocking issue stays an error at every stage.
     blocking: bool = False
+    # Set on an issue the form answers with a control of its own (HEADER_DATE: "checked the dates").
+    code: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"section": self.section, "message": self.message, "severity": self.severity}
         if self.blocking:
             d["blocking"] = True
+        if self.code:
+            d["code"] = self.code
         return d
 
 
@@ -1070,6 +1083,31 @@ def paper_dates_issue(valid_from: datetime | None, signatures: dict[str, Any] | 
             return Issue("workDescription", f"The permit starts on {start:%d/%m/%Y} but is signed on {usual:%d/%m/%Y}. "
                                             "Check both dates against the paper.", "warning")
     return None
+
+
+def header_date_issue(valid_from: datetime | None, doc_date: str | None, *, checked: bool = False) -> Issue | None:
+    """The "Date:-" at the top right of the paper against the permit's start. They are written the
+    same day (a night shift may start the next one). A gap means one of them was misread: on paper
+    12546 (2026-12-15) every date on the page was read 04/12 for 14/12, so the dates agreed with each
+    other and only the header showed it. Not recorded until someone has looked: the date is corrected,
+    or the person ticks that they checked the dates against the paper (`checked`), which leaves a
+    warning on the record. Same rule as headerDateIssue in the browser."""
+    if valid_from is None or not doc_date:
+        return None
+    try:
+        doc = date.fromisoformat(str(doc_date)[:10])
+    except ValueError:
+        return None
+    start = (valid_from.astimezone(LOCAL_TZ) if valid_from.tzinfo else valid_from).date()
+    if abs((start - doc).days) <= 1:
+        return None
+    if checked:
+        return Issue("workDescription", f"The Date at the top of the paper is {doc:%d/%m/%Y} but the permit starts on "
+                                        f"{start:%d/%m/%Y}; recorded as checked against the paper.", "warning",
+                     code="HEADER_DATE")
+    return Issue("workDescription", f"The Date at the top of the paper is {doc:%d/%m/%Y} but the permit starts on "
+                                    f"{start:%d/%m/%Y}. One of them was read wrongly: correct it from the paper, or tick "
+                                    "that you have checked the dates against the paper.", blocking=True, code="HEADER_DATE")
 
 
 def errors(issues: list[Issue]) -> list[Issue]:

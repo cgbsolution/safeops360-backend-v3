@@ -662,10 +662,12 @@ def test_the_date_line_also_goes_enlarged_and_only_to_the_front_reading(monkeypa
 
     monkeypatch.setattr(base, "extract", fake)
     asyncio.run(jsl_scan.read_permit([page, back], today="2026-12-12", plant_name="JSL"))
-    assert sent["front"][0] == 7 == len(sent["front"][1]) and "enlarged" in sent["front"][1][-1]
+    # 6 strips + the date line + the top right corner (header Date), enlarged.
+    assert sent["front"][0] == 8 == len(sent["front"][1])
+    assert "upper left part enlarged" in sent["front"][1][-2] and "top right corner enlarged" in sent["front"][1][-1]
     assert sent["back"][0] == 6 == len(sent["back"][1])
     asyncio.run(jsl_scan.read_front([page], today="2026-12-12", plant_name="JSL"))
-    assert sent["front"][0] == 4
+    assert sent["front"][0] == 5
 
 
 def test_pdf_pages_are_rendered_and_tiled():
@@ -678,13 +680,13 @@ def test_pdf_pages_are_rendered_and_tiled():
         pdf.set_font("helvetica", size=12)
         pdf.cell(text="COMMON WORK PERMIT")
     data = bytes(pdf.output())
-    files, labels, rendered, zoom = jsl_scan.prepare([base.ScanFile("p.pdf", "application/pdf", data)])
+    files, labels, rendered, zooms = jsl_scan.prepare([base.ScanFile("p.pdf", "application/pdf", data)])
     assert rendered and len(files) == 6 and labels[0] == "Page 1 of 2, top third:"
     assert all(f.media_type == "image/jpeg" for f in files)
-    assert zoom is not None and zoom.media_type == "image/jpeg"
+    assert len(zooms) == 2 and all(z.media_type == "image/jpeg" for _, z in zooms)
     # Not a PDF it can open: the document path takes it, as before.
     bad = base.ScanFile("bad.pdf", "application/pdf", b"%PDF-1.4 broken")
-    assert jsl_scan.prepare([bad]) == ([bad], [], False, None)
+    assert jsl_scan.prepare([bad]) == ([bad], [], False, [])
 
 
 def test_pdf_with_too_many_pages_is_refused_with_a_clear_message():
@@ -1302,3 +1304,94 @@ def test_a_permit_cannot_start_after_it_was_closed():
     far = jsl_cwp.paper_dates_issue(start, {"receiver": {"signed": True, "at": "2026-12-11T12:10"}})
     assert far.severity == "warning" and not far.blocking
     assert jsl_cwp.paper_dates_issue(None, sig) is None and jsl_cwp.paper_dates_issue(start, {}) is None
+
+
+# ── paper 12546 (2026-12-15): 14/12 read as 04/12 in every date on the page ──
+def _front_12546(doc="14/12/2026", day="04/12/2026"):
+    sig = {"name": "Anuj", "signed": True, "at": f"{day} 09:00"}
+    return {"isPermit": True, "serialNo": {"v": "2 Sug", "c": 0.9}, "docDate": {"v": doc, "c": 0.9},
+            "unit": {"v": "HRD", "c": 0.9}, "workTypes": {"v": ["COLD_WORK"], "c": 0.9},
+            "dateFrom": {"v": day, "c": 0.8}, "dateTo": {"v": day, "c": 0.8},
+            "timeFrom": {"v": "09:00", "c": 0.9}, "timeTo": {"v": "17:00", "c": 0.9},
+            "shift": {"v": "GENERAL", "c": 0.9}, "location": {"v": "CU-NI", "c": 0.9},
+            "workDescription": {"v": "Maintenance of Equipment", "c": 0.9},
+            "loto": {"confirm": {"signed": True, "at": f"{day} 08:30"}},
+            "declaration": {"receiver": {**sig, "name": "Ravi"}, "issuer": sig, "areaIncharge": {**sig, "name": "Avinash"}}}
+
+
+def test_the_header_date_shows_a_date_misread_the_same_way_everywhere():
+    front = jsl_scan.normalise_front(_front_12546())
+    assert front["docDate"] == "2026-12-14"
+    review = jsl_scan.build_review(front, jsl_scan.normalise_back({}), _masters(), today="2026-12-15")
+    # Never "corrected" to agree with the other dates: it is the one that shows the misread.
+    assert review["record"]["docDate"] == "2026-12-14" and review["validFrom"] == "2026-12-04T09:00"
+    assert review["fields"]["validFrom"]["status"] == "low" and "14/12/2026" in review["fields"]["validFrom"]["note"]
+    assert review["fields"]["docDate"]["status"] == "low"
+    assert "14/12/2026" in review["warnings"][0] and "04/12/2026" in review["warnings"][0]
+    # Letters in the paper number are pointed out.
+    assert review["fields"]["serialNo"]["status"] == "low"
+    # Header and dates agree: nothing to say about it.
+    ok = jsl_scan.build_review(jsl_scan.normalise_front(_front_12546(day="14/12/2026")), jsl_scan.normalise_back({}),
+                               _masters(), today="2026-12-15")
+    assert "Date at the top" not in " ".join(ok["warnings"]) and ok["fields"]["validFrom"]["status"] == "ok"
+
+
+def test_a_from_date_days_old_is_pointed_out():
+    review = jsl_scan.build_review(jsl_scan.normalise_front(_front_12546(doc=None, day="04/12/2026")),
+                                   jsl_scan.normalise_back({}), _masters(), today="2026-12-15")
+    assert review["fields"]["validFrom"]["note"] == "Check the date: 04/12/2026 is 11 days before today."
+
+
+def test_header_date_issue_blocks_until_the_dates_are_checked():
+    vf = datetime(2026, 12, 4, 9, 0, tzinfo=jsl_cwp.LOCAL_TZ)
+    issue = jsl_cwp.header_date_issue(vf, "2026-12-14")
+    assert issue.blocking and issue.code == "HEADER_DATE" and "14/12/2026" in issue.message
+    checked = jsl_cwp.header_date_issue(vf, "2026-12-14", checked=True)
+    assert not checked.blocking and checked.severity == "warning"
+    assert jsl_cwp.header_date_issue(vf, "2026-12-04") is None
+    assert jsl_cwp.header_date_issue(vf, "2026-12-05") is None  # a night shift starts the next day
+    assert jsl_cwp.header_date_issue(vf, None) is None
+    assert jsl_cwp.clean_record({"docDate": "2026-12-14"})["docDate"] == "2026-12-14"
+    assert jsl_cwp.clean_record({"docDate": "14/12/2026"})["docDate"] is None
+
+
+async def test_import_refuses_a_header_date_that_disagrees_until_checked(monkeypatch):
+    """Paper 12546: Date 14/12 at the top, every other date read as 04/12. Not recorded until the
+    date is corrected or the person ticks that the dates were checked against the paper."""
+    from fastapi import HTTPException
+
+    from app.services.ptw_formats import service as fmt
+
+    async def plant_format(db, plant_id):
+        return jsl_cwp.FORMAT_CODE
+
+    async def readiness(db):
+        return {"ready": True}
+
+    async def unit_required(db, plant_id):
+        return False
+
+    monkeypatch.setattr(fmt, "plant_format", plant_format)
+    monkeypatch.setattr(fmt, "readiness", readiness)
+    monkeypatch.setattr(fmt, "unit_required", unit_required)
+
+    class NoWrites:
+        def __getattr__(self, name):
+            raise AssertionError(f"db.{name} used before the refusal")
+
+    body = {"plantId": "plant-nw", "record": {**_record(["WORK_AT_HEIGHT"]), "docDate": "2026-12-14"},
+            "validFrom": "2026-12-04T09:00", "validTo": "2026-12-04T17:00",
+            "receiverId": "u-r", "issuerId": "u-i", "areaInchargeId": "u-a", "paperSerialNo": "",
+            "location": "CU-NI", "workDescription": "Maintenance of Equipment",
+            "signatures": {**_sig("receiver", "issuer", "areaIncharge"),
+                           "closureReceiver": {"signed": True}, "closureIssuer": {"signed": True},
+                           "closureAreaIncharge": {"signed": True}}}
+    with pytest.raises(HTTPException) as e:
+        await fmt.import_paper(NoWrites(), None, body)
+    assert e.value.status_code == 422 and "Date at the top of the paper is 14/12/2026" in e.value.detail["message"]
+    assert e.value.detail["issues"][0]["code"] == "HEADER_DATE"
+    # Ticked as checked: past this rule (stopped next by the blank serial, before any write).
+    body["datesChecked"] = True
+    with pytest.raises(HTTPException) as e:
+        await fmt.import_paper(NoWrites(), None, body)
+    assert e.value.status_code == 422 and "serial no." in e.value.detail["message"]

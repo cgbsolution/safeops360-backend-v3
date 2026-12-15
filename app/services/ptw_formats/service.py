@@ -598,6 +598,14 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
                             {"message": di.message, "issues": [di.as_dict(), *(i.as_dict() for i in issues)]})
     if di:
         issues.insert(0, di)
+    # The Date at the top of the paper against the From date: one of them misread (paper 12546).
+    dates_checked = body.get("datesChecked") is True
+    hi = jsl_cwp.header_date_issue(vf, rec.get("docDate"), checked=dates_checked)
+    if hi and hi.blocking:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            {"message": hi.message, "issues": [hi.as_dict(), *(i.as_dict() for i in issues)]})
+    if hi:
+        issues.insert(0, hi)
     if len((body.get("workDescription") or "").strip()) < 10:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "The work description needs at least 10 characters.")
     if _serial_key(body.get("paperSerialNo")) is None:  # without it the duplicate check cannot work
@@ -680,6 +688,7 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
         unit=rec["unit"], areaInchargeId=aic_id, data=data, createdById=user.id,
         scanMeta={"warnings": warnings[:60], "stage": stage, "digitisedBy": user.id, "lateSubmitted": late,
                   "digitisedAt": _iso(now), "reader": reader,
+                  **({"datesChecked": True} if hi else {}),
                   "manual": await _entered_by_hand(db, plant_id, body, reader)},
     ))
     await db.flush()
