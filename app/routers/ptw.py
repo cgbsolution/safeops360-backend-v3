@@ -249,11 +249,13 @@ async def create_permit_record(
     duration_h = (payload.validTo - payload.validFrom).total_seconds() / 3600.0
     if duration_h > max_hours:
         capped_by = binding_cap_hazard(payload.type, attached_hazards)
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            f"Validity window exceeds the {max_hours}h cap set by the "
-            f"{HAZARD_LABELS.get(capped_by, capped_by.value)} annexure.",
-        )
+        cap_msg = (f"Validity window exceeds the {max_hours}h cap set by the "
+                   f"{HAZARD_LABELS.get(capped_by, capped_by.value)} annexure.")
+        # A paper permit is recorded as written on the paper (client, 2026-12-16): noted, not refused.
+        if opts.paper_import:
+            opts.warnings.append(cap_msg)
+        else:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, cap_msg)
 
     # Impairment conflict check (PTW Control Center): a safety system impaired
     # in this zone may block new permits of this type outright ("Sprinkler

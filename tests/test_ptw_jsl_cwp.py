@@ -1013,51 +1013,6 @@ def test_closure_review_merges_the_permit_and_checks_the_paper_number():
     assert any("no. 0462" in w for w in out["warnings"])
 
 
-async def test_import_takes_a_paper_closed_on_paper(monkeypatch):
-    """A paper whose closure is signed was refused from 2026-12-08; since 2026-12-11 it is
-    recorded straight as closed and tagged late submitted. So the closure no longer stops it:
-    here it gets as far as the serial check. Only a closure dated later than now (a misread)
-    is refused, before anything is written."""
-    from fastapi import HTTPException
-
-    from app.services.ptw_formats import service as fmt
-
-    async def plant_format(db, plant_id):
-        return jsl_cwp.FORMAT_CODE
-
-    async def readiness(db):
-        return {"ready": True}
-
-    async def unit_required(db, plant_id):
-        return False
-
-    monkeypatch.setattr(fmt, "plant_format", plant_format)
-    monkeypatch.setattr(fmt, "readiness", readiness)
-    monkeypatch.setattr(fmt, "unit_required", unit_required)
-
-    class NoWrites:  # any database use before the refusal would fail the test
-        def __getattr__(self, name):
-            raise AssertionError(f"db.{name} used")
-
-    body = {"plantId": "plant-nw", "record": _record(["WORK_AT_HEIGHT"]),
-            "validFrom": "2026-12-08T12:00", "validTo": "2026-12-08T15:00",
-            "receiverId": "u-r", "issuerId": "u-i", "areaInchargeId": "u-a", "paperSerialNo": "",
-            "location": "EOT Crane No. 4 bay", "workDescription": "Replace LT brake liners on EOT crane 4",
-            "signatures": {**_sig("receiver", "issuer", "areaIncharge"),
-                           "closureReceiver": {"signed": True, "at": "2026-12-08T14:40"},
-                           "closureIssuer": {"signed": True, "at": "2026-12-08T14:50"},
-                           "closureAreaIncharge": {"signed": True, "at": "2026-12-08T14:55"}}}
-    with pytest.raises(HTTPException) as e:
-        await fmt.import_paper(NoWrites(), None, body)
-    assert e.value.status_code == 422 and "serial no." in e.value.detail["message"]   # past the closure
-
-    later = (datetime.now(timezone.utc) + timedelta(hours=3)).astimezone(IST).strftime("%Y-%m-%dT%H:%M")
-    body["signatures"]["closureAreaIncharge"] = {"signed": True, "at": later}
-    with pytest.raises(HTTPException) as e:
-        await fmt.import_paper(NoWrites(), None, body)
-    assert e.value.status_code == 422 and "later than now" in e.value.detail
-
-
 def test_duplicate_of_an_open_permit_points_to_closing_it():
     from types import SimpleNamespace
 
@@ -1070,43 +1025,6 @@ def test_duplicate_of_an_open_permit_points_to_closing_it():
     closed_dup = SimpleNamespace(number="PTW-JSL-HSR-00006", status=PermitStatus.CLOSED)
     assert "already recorded as PTW-JSL-HSR-00006, closed" in fmt.duplicate_message("0509", closed_dup, closed_paper=True)
     assert "cancel" not in fmt.duplicate_message("0509", closed_dup)
-
-
-async def test_import_refuses_a_paper_without_its_serial(monkeypatch):
-    """The paper's serial no. is what stops the same paper being registered twice: without
-    it the duplicate check cannot work, so a blank one is refused before anything is written."""
-    from fastapi import HTTPException
-
-    from app.services.ptw_formats import service as fmt
-
-    async def plant_format(db, plant_id):
-        return jsl_cwp.FORMAT_CODE
-
-    async def readiness(db):
-        return {"ready": True}
-
-    async def unit_required(db, plant_id):
-        return False
-
-    monkeypatch.setattr(fmt, "plant_format", plant_format)
-    monkeypatch.setattr(fmt, "readiness", readiness)
-    monkeypatch.setattr(fmt, "unit_required", unit_required)
-
-    class NoWrites:
-        def __getattr__(self, name):
-            raise AssertionError(f"db.{name} used for a paper without its serial")
-
-    far = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
-    body = {"plantId": "plant-nw", "record": _record(["WORK_AT_HEIGHT"]),
-            "validFrom": f"{far}T09:00", "validTo": f"{far}T12:00",
-            "receiverId": "u-r", "issuerId": "u-i", "areaInchargeId": "u-a",
-            "location": "EOT Crane No. 4 bay", "workDescription": "Replace LT brake liners on EOT crane 4",
-            "signatures": _sig("receiver", "issuer", "areaIncharge")}
-    for serial in (None, "", "   "):
-        body["paperSerialNo"] = serial
-        with pytest.raises(HTTPException) as e:
-            await fmt.import_paper(NoWrites(), None, body)
-        assert e.value.status_code == 422 and "serial no." in e.value.detail["message"], serial
 
 
 
@@ -1355,43 +1273,3 @@ def test_header_date_issue_blocks_until_the_dates_are_checked():
     assert jsl_cwp.clean_record({"docDate": "14/12/2026"})["docDate"] is None
 
 
-async def test_import_refuses_a_header_date_that_disagrees_until_checked(monkeypatch):
-    """Paper 12546: Date 14/12 at the top, every other date read as 04/12. Not recorded until the
-    date is corrected or the person ticks that the dates were checked against the paper."""
-    from fastapi import HTTPException
-
-    from app.services.ptw_formats import service as fmt
-
-    async def plant_format(db, plant_id):
-        return jsl_cwp.FORMAT_CODE
-
-    async def readiness(db):
-        return {"ready": True}
-
-    async def unit_required(db, plant_id):
-        return False
-
-    monkeypatch.setattr(fmt, "plant_format", plant_format)
-    monkeypatch.setattr(fmt, "readiness", readiness)
-    monkeypatch.setattr(fmt, "unit_required", unit_required)
-
-    class NoWrites:
-        def __getattr__(self, name):
-            raise AssertionError(f"db.{name} used before the refusal")
-
-    body = {"plantId": "plant-nw", "record": {**_record(["WORK_AT_HEIGHT"]), "docDate": "2026-12-14"},
-            "validFrom": "2026-12-04T09:00", "validTo": "2026-12-04T17:00",
-            "receiverId": "u-r", "issuerId": "u-i", "areaInchargeId": "u-a", "paperSerialNo": "",
-            "location": "CU-NI", "workDescription": "Maintenance of Equipment",
-            "signatures": {**_sig("receiver", "issuer", "areaIncharge"),
-                           "closureReceiver": {"signed": True}, "closureIssuer": {"signed": True},
-                           "closureAreaIncharge": {"signed": True}}}
-    with pytest.raises(HTTPException) as e:
-        await fmt.import_paper(NoWrites(), None, body)
-    assert e.value.status_code == 422 and "Date at the top of the paper is 14/12/2026" in e.value.detail["message"]
-    assert e.value.detail["issues"][0]["code"] == "HEADER_DATE"
-    # Ticked as checked: past this rule (stopped next by the blank serial, before any write).
-    body["datesChecked"] = True
-    with pytest.raises(HTTPException) as e:
-        await fmt.import_paper(NoWrites(), None, body)
-    assert e.value.status_code == 422 and "serial no." in e.value.detail["message"]

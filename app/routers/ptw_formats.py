@@ -134,7 +134,8 @@ async def check_jsl_permit(
         dup = await fmt.paper_duplicate(db, body.plantId, body.paperSerialNo, rec["unit"], fmt.parse_dt(body.validFrom))
         if dup is not None:
             msg = fmt.duplicate_message(body.paperSerialNo, dup, closed_paper=(body.stage or "").upper() == "CLOSED")
-            issues.insert(0, jsl_cwp.Issue("workDescription", msg, blocking=True))
+            # An alert, not a refusal (client, 2026-12-16): a paper permit is never stopped.
+            issues.insert(0, jsl_cwp.Issue("workDescription", msg, "warning"))
             # Shown at the top of the review with a link to the permit already made from this paper.
             duplicate = {"id": dup.id, "number": dup.number, "status": dup.status.value, "message": msg}
     return {"issues": [i.as_dict() for i in issues], "duplicate": duplicate,

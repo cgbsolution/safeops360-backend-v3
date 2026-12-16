@@ -140,47 +140,17 @@ def test_signatories_come_from_the_paper_with_or_without_an_account():
                    "areaIncharge": {"name": "S. Yadav", "userId": None}}
 
 
-async def test_import_needs_names_not_accounts(monkeypatch):
-    """The three people need no user account (client, 2026-12-12); a missing name is asked for."""
-    from fastapi import HTTPException
-
-    from app.services.ptw_formats import jsl_cwp
+async def test_import_needs_names_not_accounts():
+    """The three people need no user account (client, 2026-12-12). A missing name, or one account in
+    two roles, no longer stops the paper (2026-12-16): it is recorded with a note. Driven end to end
+    in tests/test_ptw_paper_alerts_only.py; here the people helper alone."""
     from app.services.ptw_formats import service as fmt
 
-    async def plant_format(db, plant_id):
-        return jsl_cwp.FORMAT_CODE
-
-    async def readiness(db):
-        return {"ready": True}
-
-    async def unit_required(db, plant_id):
-        return False
-
-    for name, fn in (("plant_format", plant_format), ("readiness", readiness), ("unit_required", unit_required)):
-        monkeypatch.setattr(fmt, name, fn)
-
-    class NoWrites:
-        def __getattr__(self, name):
-            raise AssertionError(f"db.{name} used")
-
-    body = {"plantId": "p", "record": {"workTypes": ["COLD_WORK"]}, "validFrom": "2026-12-08T12:00",
-            "validTo": "2026-12-08T15:00", "paperSerialNo": "", "location": "Bay 4",
-            "workDescription": "Replace brake liners",
-            "signatures": {"receiver": {"signed": True, "writtenName": "Ram Singh"},
-                           "issuer": {"signed": True, "writtenName": "A. Verma"}}}
-    with pytest.raises(HTTPException) as e:
-        await fmt.import_paper(NoWrites(), None, body)
-    assert e.value.status_code == 422 and "name of the Area In-charge" in e.value.detail
-
-    body["signatures"]["areaIncharge"] = {"signed": True, "writtenName": "S. Yadav"}
-    with pytest.raises(HTTPException) as e:       # past the people check: stops at the missing serial
-        await fmt.import_paper(NoWrites(), None, body)
-    assert "serial no." in e.value.detail["message"]
-
-    body |= {"receiverId": "u1", "issuerId": "u1"}
-    with pytest.raises(HTTPException) as e:
-        await fmt.import_paper(NoWrites(), None, body)
-    assert "three different people" in e.value.detail
+    body = {"receiverId": "u1", "issuerId": "u1"}
+    sigs = {"receiver": {"signed": True, "writtenName": "Ram Singh"}, "issuer": {"signed": True, "writtenName": "A. Verma"}}
+    people = fmt.written_signatories(body, sigs)
+    assert people["receiver"] == {"name": "Ram Singh", "userId": "u1"}
+    assert people["areaIncharge"] == {"name": None, "userId": None}
 
 
 async def test_paper_state_without_accounts_writes_no_approval():
@@ -214,8 +184,19 @@ async def test_paper_state_without_accounts_writes_no_approval():
     assert (p.closedById, p.issuedById, p.activatedById, p.siteVerifiedById) == (None, None, None, None)
 
     p = permit()
-    await fmt._apply_paper_state(Db(), p, "CLOSED", {}, {}, "on paper", "scanner", issuer_id="i", aic_id="a", receiver_id="r")
-    assert [a.approverId for a in added] == ["i", "a", "a"] and p.closedById == "a"
+    signed = {"closureAreaIncharge": {"name": "S. Yadav", "at": "2026-12-08T17:00", "source": "PAPER"}}
+    await fmt._apply_paper_state(Db(), p, "CLOSED", signed, {}, "on paper", "scanner", issuer_id="i", aic_id="a", receiver_id="r")
+    assert [(a.step, a.approverId) for a in added] == [("ISSUER", "i"), (fmt.AREA_STEP, "a"), ("CLOSURE", "a")]
+    assert p.closedById == "a"
+
+    # Closed without the Area In-charge's closure signature (recorded since 2026-12-16): no
+    # closure approval is put down for them; only a time written in the box dates the closure.
+    added.clear()
+    p = permit()
+    unsigned = {"closureAreaIncharge": {"at": "2026-12-08T17:10", "signed": False}}
+    await fmt._apply_paper_state(Db(), p, "CLOSED", unsigned, {}, "on paper", "scanner", issuer_id="i", aic_id="a", receiver_id="r")
+    assert [a.step for a in added] == ["ISSUER", fmt.AREA_STEP] and p.status == PermitStatus.CLOSED
+    assert p.closedAt == datetime(2026, 12, 8, 11, 40, tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize(("read", "kept"), [
