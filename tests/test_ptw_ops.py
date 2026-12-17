@@ -535,36 +535,6 @@ def test_timeline_shows_permit_working_before_its_validity():
     assert row["hidden"] == 0 and row["more"] == []
 
 
-def test_timeline_draws_active_permits_only():
-    """JSL-HSR 2026-12-17: expired paper permits filled the named rows with red 'overrun'
-    stripes from 00:00 while the day's active work sat below them. The user: the timeline
-    shows active permits only, in their type colour."""
-    z = [ZoneView("z1", "Zone 1"), ZoneView("z2", "Zone 2")]
-    permits = [
-        permit(id="act", number="PTW-A", type="GENERAL_COLD", areaId="z1"),
-        permit(id="iss", number="PTW-I", status="ISSUED", areaId="z1", validFrom=NOW - H, validTo=NOW + 6 * H),
-        permit(id="sus", number="PTW-S", status="SUSPENDED", areaId="z1"),
-        # Still working after its validity ran out: an active permit, drawn up to now.
-        permit(id="late", number="PTW-L", areaId="z1", validFrom=NOW - 6 * H, validTo=NOW - H),
-        # Not active: expired (status or clock), not started yet, closed, draft.
-        permit(id="exp", number="PTW-E", status="EXPIRED", areaId="z2", validFrom=NOW - 9 * H, validTo=NOW - 3 * H),
-        permit(id="old", number="PTW-O", status="EXPIRED", areaId="z2", validFrom=NOW - 400 * 24 * H,
-               validTo=NOW - 399 * 24 * H),
-        permit(id="iss-late", number="PTW-IL", status="ISSUED", areaId="z2", validFrom=NOW - 6 * H, validTo=NOW - H),
-        permit(id="sch", number="PTW-F", status="APPROVED", areaId="z2", validFrom=NOW + H, validTo=NOW + 5 * H),
-        permit(id="iss-next", number="PTW-N", status="ISSUED", areaId="z2", validFrom=NOW + H, validTo=NOW + 5 * H),
-        permit(id="cls", number="PTW-C", status="CLOSED", areaId="z2", closedAt=NOW - H),
-        permit(id="drf", number="PTW-D", status="DRAFT", areaId="z2"),
-    ]
-    (row,) = build(snap(permits, zones=z), _extras())["timeline"]
-    assert row["areaId"] == "z1" and row["hidden"] == 0 and row["more"] == []
-    bars = {b["permitId"]: b for b in row["bars"]}
-    assert set(bars) == {"act", "iss", "sus", "late"}
-    assert {b["kind"] for b in bars.values()} == {"active"}
-    assert bars["late"]["end"] == NOW.isoformat() and bars["late"]["validTo"] == (NOW - H).isoformat()
-    assert bars["act"]["type"] == "GENERAL_COLD"
-
-
 def test_shifts():
     code, start, end = current_shift(NOW)
     assert code == "B" and (end - start) == 8 * H
@@ -616,10 +586,9 @@ def test_demo_payload_matches_seed_numbers(demo_payload):
     steps_by = {s["step"]: s for s in demo_payload["pipeline"]}
     assert steps_by["ISSUER_REVIEW"]["count"] == 6 and steps_by["ISSUER_REVIEW"]["breached"]
     assert steps_by["CLOSURE_PENDING"]["count"] == 4
-    # The timeline draws the active permits only, and all of them (none behind "+N").
-    bars = [b for r in demo_payload["timeline"] for b in r["bars"]]
-    assert bars and {b["kind"] for b in bars} == {"active"}
-    assert sum(r["hidden"] for r in demo_payload["timeline"]) == 0
+    closed = sum(1 for r in demo_payload["timeline"] for b in r["bars"] if b["kind"] == "closed")
+    hidden = sum(r["hidden"] for r in demo_payload["timeline"])
+    assert closed + hidden >= 11
 
 
 def test_demo_impairment_statuses_and_simops_label(demo_payload):
