@@ -230,6 +230,21 @@ def pack_lanes(bars: list[dict[str, Any]], max_lanes: int = MAX_LANES) -> tuple[
     return placed, more
 
 
+def timeline_active_end(p: PermitView, now: datetime) -> datetime | None:
+    """Where a permit's timeline bar ends, or None when the permit is not active now: the
+    timeline draws active permits only (not draft, scheduled, expired-open or closed)."""
+    if not is_open(p):
+        return None
+    if p.status in WORKING_STATUSES:
+        # Work on site: drawn to now even if its validity has run out, as it is still working.
+        return max(p.validTo, now)
+    if p.status == "ISSUED" and p.validFrom <= now <= p.validTo:
+        return p.validTo
+    if p.status in ("WORK_COMPLETED", "HANDBACK_INSPECTION") and now <= p.validTo:
+        return p.workCompletedAt or p.validTo
+    return None
+
+
 # ── sections ─────────────────────────────────────────────────────────────────
 def _in_area(p: PermitView, area: str | None) -> bool:
     return area is None or p.areaId == area
@@ -430,32 +445,25 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
         })
 
     # ── timeline ──
+    # Active permits only, each in its type colour (user, 2026-12-17): expired-but-open
+    # (overrun), scheduled and closed permits are no longer drawn. On JSL-HSR the expired
+    # paper permits took the named rows with red stripes from 00:00 and the day's active work
+    # sat under them; overdue permits are still counted in "On site now" and the exceptions.
     w0, w1 = ex.windowStart, ex.windowEnd
     rows: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
     for p in permits:
-        if p.status in ("DRAFT", "CANCELLED", "REJECTED"):
+        end = timeline_active_end(p, now)
+        if end is None:
             continue
-        if p.status == "CLOSED" or p.closedAt:
-            kind, end = "closed", p.closedAt or p.validTo
-        elif expired_open(p, now):
-            kind, end = "overrun", now
-        elif p.status in RUNNING_STATUSES and p.validFrom <= now:
-            kind, end = "active", p.validTo
-        elif p.status in WORKING_STATUSES:
+        start = p.validFrom
+        if start > now:
             # Working before its validity starts (00033: activated 17 Dec, valid from 18 Dec):
             # still work on site now, so it is drawn from when it went active.
-            kind, end = "active", p.validTo
-        elif p.status in ("WORK_COMPLETED", "HANDBACK_INSPECTION"):
-            kind, end = "active", p.workCompletedAt or p.validTo
-        else:
-            kind, end = "scheduled", p.validTo
-        start = p.validFrom
-        if kind == "active" and start > now:
             start = min(p.activatedAt or now, now)
         if end <= w0 or start >= w1:
             continue
         rows[p.areaId].append({
-            "permitId": p.id, "number": p.number, "type": p.type, "kind": kind,
+            "permitId": p.id, "number": p.number, "type": p.type, "kind": "active",
             "start": iso(start), "end": iso(end), "validTo": iso(p.validTo),
             "holder": p.receiverName, "_start": start, "_end": end,
         })
