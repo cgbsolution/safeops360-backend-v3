@@ -31,7 +31,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.services import ptw_scan as base
-from app.services.ptw_formats import jsl_cwp
+from app.services.ptw_formats import jsl_cwp, jsl_dates
 
 LOW = base.LOW_CONFIDENCE
 # What the Control Center map calls a permit with no area of the plant.
@@ -67,7 +67,7 @@ Respond with ONLY one JSON object, no prose:
   "workTypes": {{"v": ["<codes ticked>"], "c": 0.0}},
   "otherWorkType": {{"v": "<text after Other: or null>", "c": 0.0}},
   "dateFrom": {{"v": "DD/MM/YYYY, DD/MM or null", "c": 0.0}}, "dateTo": {{"v": "DD/MM/YYYY, DD/MM or null", "c": 0.0}},
-  "timeFrom": {{"v": "HH:MM 24h or null", "c": 0.0}}, "timeTo": {{"v": "HH:MM 24h or null", "c": 0.0}},
+  "timeFrom": {{"v": "<as written, with any AM / PM: 9:00, 6:00, 3 PM, 17:30; or null>", "c": 0.0}}, "timeTo": {{"v": "<as written or null>", "c": 0.0}},
   "shift": {{"v": "GENERAL|A|B|C|null", "c": 0.0}},
   "location": {{"v": "...", "c": 0.0}},
   "department": {{"v": "<written after Department:- on the Location line, or null>", "c": 0.0}},
@@ -75,10 +75,10 @@ Respond with ONLY one JSON object, no prose:
   "workDescription": {{"v": "...", "c": 0.0}},
   "checks": {{"S1": {{"a": "Y|N|NA|null", "d": "<write-in on the line or null>", "c": 0.0}}, ...one per S1..S13}},
   "loto": {{"sheetAttached": "YES|NO|null", "rows": [{{"control": "...", "lockNo": "...", "tagged": "Y|N|null", "remarks": "...", "c": 0.0}}],
-           "confirm": {{"signed": false, "name": "<or null>", "at": "DD/MM/YYYY HH:MM, DD/MM HH:MM or null"}}}},
+           "confirm": {{"signed": false, "name": "<or null>", "at": "<date then time, as written, or null>"}}}},
   "gas": [{{"time": "HH:MM", "o2": <number or null>, "lel": <number or null>, "toxicGas": "<CO|H2S|...|null>", "toxicPpm": <number or null>, "tester": "<name or null>", "c": 0.0}}],
   "persons": [{{"name": "...", "signed": false, "htFit": true, "c": 0.0}}],
-  "declaration": {{"receiver": {{"name": "...", "department": "<or null>", "signed": false, "at": "DD/MM/YYYY HH:MM, DD/MM HH:MM or null"}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
+  "declaration": {{"receiver": {{"name": "...", "department": "<or null>", "signed": false, "at": "<date then time, as written, or null>"}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
   "closure": {{"items": {{"<code>": true}}, "receiver": {{...}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
   "handover": [{{"date": "DD/MM/YYYY", "timeFrom": "HH:MM", "timeTo": "HH:MM", "receiverName": "...", "receiverSigned": false, "issuerName": "...", "issuerSigned": false}}],
   "unreadable": ["<key>", ...],
@@ -107,9 +107,12 @@ Codes:
 - docDate: the date handwritten after "Date:-" in the box at the top right of the page, under Doc. No. and Rev. No.
 - Dates on this form are day-first. Give a year only where one is written on the paper (a two-digit year as
   written: 16/12/26). docDate and the From / To dates are normally written with a year: read it. The Date & Time
-  beside each signature is often written without a year ("16/12 - 9:00 AM"): give it as DD/MM HH:MM. Never add,
+  beside each signature is often written without a year ("16/12 - 9:00 AM"): give it as written. Never add,
   guess or change a year.
-- Times as written, converted to 24 h (9:00 AM = 09:00, 4 PM = 16:00). Read every date from its own place on
+- Times exactly as written, with any AM / PM written beside them ("9:00", "6:00", "3 Pm", "17:30"): never convert
+  a time, never add or drop AM / PM, never work one time out from another. "(max. 8 hrs)" is printed on the form:
+  it is not a time. A row with nothing written in it is null: never copy a name, date or time from another row
+  (the PERMIT CLOSURE rows are often blank while the DECLARATION rows above them are filled). Read every date from its own place on
   the paper, digit by digit, and never copy or adjust one date to agree with another: the dates are compared
   afterwards, so a date read on its own is what is wanted even when it differs. 0 and 2, 1 and 7, 3 and 8 look
   alike in handwriting. A 1 written close to the next digit, or touching a printed line or box border, is still
@@ -325,6 +328,100 @@ def clean_serial(v: Any) -> str | None:
     return t
 
 
+def _at_clock(raw: Any) -> jsl_dates.Clock | None:
+    """The time written in a signature's Date & Time ('16/12 - 9:00 AM' -> 9:00 AM), as written."""
+    s = base._clean_str(raw, 40)
+    if not s:
+        return None
+    parts = [p for p in s.replace(",", " ").split() if p not in ("-", "–", "@", "at")]
+    if parts and _date(parts[0]):
+        parts = parts[1:]
+    return jsl_dates.clock(" ".join(parts)) if parts else None
+
+
+def _plus(day: str, minutes: int) -> str:
+    """'2026-12-17' + 1080 minutes -> '2026-12-17T18:00' (a date without a year stays without one)."""
+    yearless = day.startswith("--")
+    d = date(2000, int(day[2:4]), int(day[5:7])) if yearless else date.fromisoformat(day[:10])
+    at = datetime(d.year, d.month, d.day) + timedelta(minutes=minutes)
+    return at.strftime("--%m-%dT%H:%M" if yearless else "%Y-%m-%dT%H:%M")
+
+
+def _gap(a: str, b: str) -> int:
+    """Days from date a to date b as written; a date without a year is taken in the other's year."""
+    def md(s: str) -> date:
+        return date(2000, int(s[2:4]), int(s[5:7])) if s.startswith("--") else date(2000, int(s[5:7]), int(s[8:10]))
+
+    try:
+        if a.startswith("--") or b.startswith("--"):
+            g = (md(b) - md(a)).days
+            return g + 366 if g < -300 else g  # 31/12 to 01/01
+        return (date.fromisoformat(b[:10]) - date.fromisoformat(a[:10])).days
+    except ValueError:
+        return 0
+
+
+def _shown(day: str) -> str:
+    return f"{day[5:7]}/{day[2:4]}" if day.startswith("--") else _dmy(date.fromisoformat(day[:10]))
+
+
+def _window(out: dict[str, Any], data: dict[str, Any], take) -> None:  # noqa: ANN001
+    """validFrom / validTo from the Date and Time line as written (jsl_dates.settle_window decides what a
+    time with no AM / PM means: "17/12/26 to 17/12/26, 09 to 06 hrs" is 09:00-18:00 that day). A date
+    left blank takes the other one, else the Date at the top. Notes in out["timeNotes"]; a note ending in
+    jsl_dates.CHECK is a doubt the review flags."""
+    conf = out["conf"]
+    df, dt = take("dateFrom", _date), take("dateTo", _date)
+    tf, tt = take("timeFrom", jsl_dates.clock), take("timeTo", jsl_dates.clock)
+    notes: dict[str, str] = {}
+    if df and not dt:
+        dt, conf["dateTo"] = df, conf.get("dateFrom", 0)  # one date written for a same-day permit
+    elif dt and not df:
+        df, conf["dateFrom"] = dt, conf.get("dateTo", 0)
+    elif not df and not dt and out.get("docDate") and (tf or tt):
+        df = dt = out["docDate"]
+        conf["dateFrom"] = conf["dateTo"] = min(conf.get("docDate", 0), LOW - 0.05)
+        note = f"No date is written on the Date / Time line: the Date at the top ({_shown(df)}) is taken.{jsl_dates.CHECK}"
+        notes = {"validFrom": note, "validTo": note}
+    decl = data.get("declaration") if isinstance(data.get("declaration"), dict) else {}
+    signed = [c for who in ("receiver", "issuer", "areaIncharge")
+              if (c := _at_clock((decl.get(who) or {}).get("at") if isinstance(decl.get(who), dict) else None))]
+    gap = _gap(df, dt) if df and dt else 0
+    start, end, tnotes = jsl_dates.settle_window(tf, tt, gap if gap in (0, 1) else 0, out.get("shift"), signed)
+    for k, n in tnotes.items():
+        notes[k] = f"{notes[k]} {n}" if k in notes else n
+    out["validFrom"] = _plus(df, start) if df and start is not None else None
+    out["validTo"] = (_plus(df, end) if gap in (0, 1) else _plus(dt, end % jsl_dates.DAY)) if dt and end is not None else None
+    out["timeNotes"] = notes
+    out["timeWritten"] = {"validFrom": tf.text() if tf else None, "validTo": tt.text() if tt else None}
+    out["_window"] = (start, end)
+    conf["validFrom"] = min(conf.get("dateFrom", 0), conf.get("timeFrom", 0))
+    conf["validTo"] = min(conf.get("dateTo", 0) or conf.get("dateFrom", 0), conf.get("timeTo", 0))
+
+
+def _signed_clock(out: dict[str, Any], decl: dict[str, Any], clo: dict[str, Any], loto_confirm: Any) -> None:
+    """A signature time written without AM / PM ('6:00') is read as the hour nearest the permit's From
+    (declaration, LOTO) or To (closure): a closure signed "6:00" on a 09:00-18:00 permit is 18:00."""
+    start, end = out.pop("_window", (None, None))
+    rows = [(out["declaration"], decl, start), (out["closure"], clo, None if end is None else end % jsl_dates.DAY)]
+    for parsed, raw, ref in rows:
+        for who, person in parsed.items():
+            r = raw.get(who) if isinstance(raw.get(who), dict) else {}
+            _nearest_at(person, r.get("at"), ref)
+    if isinstance(loto_confirm, dict):
+        _nearest_at(out["lotoConfirm"], loto_confirm.get("at"), start)
+
+
+def _nearest_at(person: dict[str, Any], raw: Any, ref: int | None) -> None:
+    c = _at_clock(raw)
+    at = person.get("at")
+    if ref is None or c is None or c.mark or not 1 <= c.h <= 11 or not at or len(at) < 16:
+        return
+    best = jsl_dates.nearest(c, ref)
+    if best != c.h * 60 + c.m:
+        person["at"] = f"{at[:-5]}{best // 60:02d}:{best % 60:02d}"
+
+
 def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("isPermit") is False:
         return {"isPermit": False}
@@ -344,17 +441,8 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     wt_raw, conf["workTypes"] = _fv(data.get("workTypes"))
     out["workTypes"] = jsl_cwp.clean_work_types(wt_raw)
     out["otherWorkType"] = take("otherWorkType", lambda v: base._clean_str(v, 120))
-    df, dt = take("dateFrom", _date), take("dateTo", _date)
-    tf, tt = take("timeFrom", _time), take("timeTo", _time)
-    if df and not dt:
-        dt = df  # one date written for a same-day permit
-    if df and dt and tf and tt and dt == df and tt <= tf:
-        warn = "The 'To' time is earlier than 'From' on the same date; check whether the permit runs past midnight."
-        out.setdefault("warnings", []).append(warn)
-    out["validFrom"], out["validTo"] = _dt_local(df, tf), _dt_local(dt, tt)
-    conf["validFrom"] = min(conf.get("dateFrom", 0), conf.get("timeFrom", 0))
-    conf["validTo"] = min(conf.get("dateTo", 0) or conf.get("dateFrom", 0), conf.get("timeTo", 0))
     out["shift"] = take("shift", jsl_cwp.clean_shift)
+    _window(out, data, take)
     out["location"] = take("location", lambda v: _plain_dashes(base._clean_str(v, 300)))
     out["department"] = take("department", lambda v: _plain_dashes(base._clean_str(v, 120)))
     out["contractor"] = take("contractor", lambda v: _plain_dashes(base._clean_str(v, 160)))
@@ -410,6 +498,7 @@ def normalise_front(data: dict[str, Any]) -> dict[str, Any]:
     items = clo.get("items") if isinstance(clo.get("items"), dict) else {}
     out["closureItems"] = {c: bool(items.get(c)) for c in jsl_cwp.CLOSURE_ITEM_CODES}
     out["closure"] = {k: _person(clo.get(k)) for k in ("receiver", "issuer", "areaIncharge")}
+    _signed_clock(out, decl, clo, (data.get("loto") or {}).get("confirm") if isinstance(data.get("loto"), dict) else None)
     hand = []
     for h in (data.get("handover") or [])[: jsl_cwp.MAX_HANDOVER_ROWS]:
         if isinstance(h, dict) and any(h.get(k) for k in ("date", "timeFrom", "timeTo")):
@@ -758,9 +847,10 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     doubts, date_warnings = date_doubts(front, today)
     warnings += date_warnings
     doubts.update(date_notes)
+    written = front.get("timeWritten") or {}
     for k in ("validFrom", "validTo"):  # shown as "On the paper: ..." beside the box: day first, like the paper
         d, value = _day(fields[k]["value"]), fields[k]["value"]
-        fields[k]["text"] = None if k in date_notes or d is None else f"{_dmy(d)} {value[11:]}"
+        fields[k]["text"] = None if k in date_notes or d is None else f"{_dmy(d)} {written.get(k) or value[11:]}"
     for fix in (date_fix, year_fix):
         if fix:
             warnings.insert(0, fix)
@@ -776,6 +866,15 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     for k, note in doubts.items():
         if k in fields and fields[k]["status"] in ("ok", "low"):
             fields[k] = {**fields[k], "status": "low", "note": note}
+    # What a time written without AM / PM was taken as (jsl_dates.settle_window): shown beside the box,
+    # and flagged when it is a doubt (a night shift, a date taken from the top of the page).
+    for k, note in (front.get("timeNotes") or {}).items():
+        f = fields.get(k)
+        if not f or f["status"] not in ("ok", "low"):
+            continue
+        low = f["status"] == "low" or note.endswith(jsl_dates.CHECK)
+        fields[k] = {**f, "status": "low" if low else "ok",
+                     "note": f"{f['note']} {note}" if f.get("note") and k in doubts else note}
 
     # Area: the written location against the plant's areas. A near-exact name is a match; else the
     # area whose distinctive words appear in the location is suggested (and flagged for a check).
@@ -1092,14 +1191,20 @@ def _zooms(page: base.ScanFile) -> Zooms:
 
 def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool, Zooms]:
     """→ (images or the PDF to send, labels, rendered-from-PDF, enlarged parts of the first page)."""
+    return _prepare(files)[:4]  # type: ignore[return-value]
+
+
+def _prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool, Zooms, list[base.ScanFile]]:
+    """prepare, plus the whole pages as images (for the dates read; empty when none opens as one)."""
     if files and files[0].media_type == "application/pdf" and TILE_IMAGES:
         pages = render_pdf(files[0])
         if pages:
             out, labels = tile_photos(pages, noun="Page")
-            return out, labels, True, _zooms(pages[0])
-        return files, [], False, []
+            return out, labels, True, _zooms(pages[0]), pages
+        return files, [], False, [], []
     out, labels = tile_photos(files)
-    return out, labels, False, _zooms(files[0]) if files and labels else []
+    images = [f for f in files if f.media_type.startswith("image/")]
+    return out, labels, False, _zooms(files[0]) if files and labels else [], images
 
 
 def _with_zoom(files: list[base.ScanFile], labels: list[str], zooms: Zooms) -> tuple[list[base.ScanFile], list[str]]:
@@ -1109,19 +1214,21 @@ def _with_zoom(files: list[base.ScanFile], labels: list[str], zooms: Zooms) -> t
 
 async def read_front(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, str]:
     """The front only (declaration and closure): enough to close a paper permit from the
-    closed paper, at half the cost of reading both sides."""
-    files, labels, rendered, zoom = await asyncio.to_thread(prepare, files)
+    closed paper, at half the cost of reading both sides. The dates read runs beside it."""
+    files, labels, rendered, zoom, pages = await asyncio.to_thread(_prepare, files)
     files, labels = _with_zoom(files, labels, zoom)
-    raw, method = await base.extract(files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
-                                     max_tokens=MAX_TOKENS_FRONT, label="jsl closure scan", labels=labels,
-                                     timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
+    front_task = base.extract(files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
+                              max_tokens=MAX_TOKENS_FRONT, label="jsl closure scan", labels=labels,
+                              timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
+    (raw, method), dates = await asyncio.gather(front_task, jsl_dates.read_dates(pages, today=today))
+    jsl_dates.merge(raw, dates)
     return raw, ("pdf_pages" if rendered else method)
 
 
 async def read_permit(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, dict, str]:
-    """Both calls in parallel. The front is required; a failed back read
-    degrades to 'back side not read' rather than failing the scan."""
-    files, labels, rendered, zoom = await asyncio.to_thread(prepare, files)
+    """The front, the back and the dates (jsl_dates) read in parallel. The front is required; a failed
+    back read degrades to 'back side not read', a failed dates read to the front's own dates."""
+    files, labels, rendered, zoom, pages = await asyncio.to_thread(_prepare, files)
     front_files, front_labels = _with_zoom(files, labels, zoom)
     front_task = base.extract(front_files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
                               max_tokens=MAX_TOKENS_FRONT, label="jsl scan front", labels=front_labels,
@@ -1129,8 +1236,10 @@ async def read_permit(files: list[base.ScanFile], *, today: str, plant_name: str
     back_task = base.extract(files, today=today, plant_name=plant_name, system=BACK_SYSTEM,
                              max_tokens=MAX_TOKENS_BACK, label="jsl scan back", labels=labels,
                              timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
-    front_res, back_res = await asyncio.gather(front_task, back_task, return_exceptions=True)
+    front_res, back_res, dates = await asyncio.gather(front_task, back_task, jsl_dates.read_dates(pages, today=today),
+                                                      return_exceptions=True)
     if isinstance(front_res, BaseException):
         raise front_res
     back_raw = back_res[0] if not isinstance(back_res, BaseException) else {}
+    jsl_dates.merge(front_res[0], None if isinstance(dates, BaseException) else dates)
     return front_res[0], back_raw, ("pdf_pages" if rendered else front_res[1])

@@ -598,7 +598,9 @@ def settle_paper_window(vf: datetime | None, vt: datetime | None, sigs: dict[str
                         now: datetime) -> tuple[datetime, datetime, list[str]]:
     """From / To for a paper permit, which is recorded whatever the form holds (client, 2026-12-16:
     gaps on the paper are alerts, never a refusal). No From: the earliest declaration signature
-    time, else now. A To before From: the next day (a night shift written on one date). No To, or
+    time, else now. A To before From on the same date: the same day on the 12-hour clock when that
+    makes a window of up to 12 hours ("09:00 to 06:00" is 09:00-18:00, 2026-12-17: the paper says
+    "09 to 06" and means 6 PM), else the next day (a night shift written on one date). No To, or
     one that still does not fit: From + 8 h. Every fill-in is a note kept on the permit."""
     notes: list[str] = []
     if vf is None:
@@ -606,7 +608,14 @@ def settle_paper_window(vf: datetime | None, vt: datetime | None, sigs: dict[str
         vf = signed[0] if signed else now.replace(second=0, microsecond=0)
         notes.append(f"The 'From' date and time was not filled in; recorded as {jsl_cwp.local_text(vf)} "
                      + ("(the first declaration signature)." if signed else "(when it was digitised)."))
-    if vt is not None and vt < vf and vt + timedelta(days=1) > vf:
+    pm = vt + timedelta(hours=12) if vt is not None else None
+    if (vt is not None and pm is not None and vt <= vf < pm and pm - vf <= timedelta(hours=12)
+            and vt.astimezone(LOCAL_TZ).date() == vf.astimezone(LOCAL_TZ).date()
+            and 1 <= vt.astimezone(LOCAL_TZ).hour < 12):
+        vt = pm
+        notes.append(f"The 'To' time is earlier than 'From' on the same date; taken as {jsl_cwp.local_text(vt)}, "
+                     "the same day (12-hour clock).")
+    elif vt is not None and vt < vf and vt + timedelta(days=1) > vf:
         vt = vt + timedelta(days=1)
         notes.append(f"The 'To' time is earlier than 'From'; taken as the next day, {jsl_cwp.local_text(vt)} "
                      "(a night shift).")

@@ -476,9 +476,11 @@ def test_normalise_front():
     assert jsl_scan.normalise_front({"isPermit": False}) == {"isPermit": False}
 
 
-def test_normalise_front_warns_on_past_midnight():
-    f = jsl_scan.normalise_front(_front_raw(timeFrom={"v": "22:00", "c": 0.9}, timeTo={"v": "06:00", "c": 0.9}))
-    assert any("past midnight" in w for w in f["warnings"])
+def test_normalise_front_night_shift_runs_to_the_next_day():
+    f = jsl_scan.normalise_front(_front_raw(timeFrom={"v": "22:00", "c": 0.9}, timeTo={"v": "06:00", "c": 0.9},
+                                            shift={"v": "C", "c": 0.9}))
+    assert (f["validFrom"], f["validTo"]) == ("2026-12-03T22:00", "2026-12-04T06:00")
+    assert "night shift" in f["timeNotes"]["validTo"]
 
 
 def test_normalise_back():
@@ -660,8 +662,14 @@ def test_the_date_line_also_goes_enlarged_and_only_to_the_front_reading(monkeypa
         sent["front" if system == jsl_scan.FRONT_SYSTEM else "back"] = (len(files), labels)
         return {}, "vision"
 
+    async def fake_dates(pages, *, today):
+        sent["dates"] = len(pages)
+        return None
+
     monkeypatch.setattr(base, "extract", fake)
+    monkeypatch.setattr(jsl_scan.jsl_dates, "read_dates", fake_dates)
     asyncio.run(jsl_scan.read_permit([page, back], today="2026-12-12", plant_name="JSL"))
+    assert sent["dates"] == 2  # the whole pages go to the dates read
     # 6 strips + the date line + the top right corner (header Date), enlarged.
     assert sent["front"][0] == 8 == len(sent["front"][1])
     assert "upper left part enlarged" in sent["front"][1][-2] and "top right corner enlarged" in sent["front"][1][-1]

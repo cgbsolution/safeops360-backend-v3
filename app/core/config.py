@@ -143,6 +143,11 @@ class Settings(BaseSettings):
     # the agent level (Agent.escalationModelId), but this acts as the
     # platform-wide hint for newly-seeded agents.
     anthropic_escalation_model: str = "claude-opus-4-7"
+    # JSL paper permits: a second, focused read of only the dates and times (ptw_formats/jsl_dates.py).
+    # The main read (anthropic_model) got 23 of 26 handwritten papers' validity wrong (2026-12-17).
+    # Empty model = no second read (the main read's dates are used, still with the clock rules).
+    ptw_scan_dates_model: str = "claude-opus-5-5"
+    ptw_scan_dates_effort: str = "medium"
     # Tool-loop iteration cap and per-turn output cap for Pattern B
     # agents. Surface here so the operations dashboard can tune them
     # without code edits.
