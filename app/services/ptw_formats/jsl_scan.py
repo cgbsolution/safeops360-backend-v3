@@ -62,11 +62,11 @@ Respond with ONLY one JSON object, no prose:
   "isPermit": true,
   "printedCheck13": "<the first eight PRINTED words of safety check line 13>",
   "serialNo": {{"v": "<PTW Serial No. as written or null>", "c": 0.0}},
-  "docDate": {{"v": "DD/MM/YYYY or null", "c": 0.0}},
+  "docDate": {{"v": "DD/MM/YYYY, DD/MM or null", "c": 0.0}},
   "unit": {{"v": "HRD|CRD|null", "c": 0.0}},
   "workTypes": {{"v": ["<codes ticked>"], "c": 0.0}},
   "otherWorkType": {{"v": "<text after Other: or null>", "c": 0.0}},
-  "dateFrom": {{"v": "DD/MM/YYYY or null", "c": 0.0}}, "dateTo": {{"v": "DD/MM/YYYY or null", "c": 0.0}},
+  "dateFrom": {{"v": "DD/MM/YYYY, DD/MM or null", "c": 0.0}}, "dateTo": {{"v": "DD/MM/YYYY, DD/MM or null", "c": 0.0}},
   "timeFrom": {{"v": "HH:MM 24h or null", "c": 0.0}}, "timeTo": {{"v": "HH:MM 24h or null", "c": 0.0}},
   "shift": {{"v": "GENERAL|A|B|C|null", "c": 0.0}},
   "location": {{"v": "...", "c": 0.0}},
@@ -75,10 +75,10 @@ Respond with ONLY one JSON object, no prose:
   "workDescription": {{"v": "...", "c": 0.0}},
   "checks": {{"S1": {{"a": "Y|N|NA|null", "d": "<write-in on the line or null>", "c": 0.0}}, ...one per S1..S13}},
   "loto": {{"sheetAttached": "YES|NO|null", "rows": [{{"control": "...", "lockNo": "...", "tagged": "Y|N|null", "remarks": "...", "c": 0.0}}],
-           "confirm": {{"signed": false, "name": "<or null>", "at": "DD/MM/YYYY HH:MM or null"}}}},
+           "confirm": {{"signed": false, "name": "<or null>", "at": "DD/MM/YYYY HH:MM, DD/MM HH:MM or null"}}}},
   "gas": [{{"time": "HH:MM", "o2": <number or null>, "lel": <number or null>, "toxicGas": "<CO|H2S|...|null>", "toxicPpm": <number or null>, "tester": "<name or null>", "c": 0.0}}],
   "persons": [{{"name": "...", "signed": false, "htFit": true, "c": 0.0}}],
-  "declaration": {{"receiver": {{"name": "...", "department": "<or null>", "signed": false, "at": "DD/MM/YYYY HH:MM or null"}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
+  "declaration": {{"receiver": {{"name": "...", "department": "<or null>", "signed": false, "at": "DD/MM/YYYY HH:MM, DD/MM HH:MM or null"}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
   "closure": {{"items": {{"<code>": true}}, "receiver": {{...}}, "issuer": {{...}}, "areaIncharge": {{...}}}},
   "handover": [{{"date": "DD/MM/YYYY", "timeFrom": "HH:MM", "timeTo": "HH:MM", "receiverName": "...", "receiverSigned": false, "issuerName": "...", "issuerSigned": false}}],
   "unreadable": ["<key>", ...],
@@ -105,7 +105,11 @@ Codes:
   Sign box. htFit = the "Yes" box under Height Fitness is ticked (the "NA" box or a blank = false).
 - handover: the rows under PERMIT HANDOVER / EXTENSION; receiverSigned / issuerSigned = a mark in that Sign box.
 - docDate: the date handwritten after "Date:-" in the box at the top right of the page, under Doc. No. and Rev. No.
-- Dates on this form are day-first. Times as written, converted to 24 h. Read every date from its own place on
+- Dates on this form are day-first. Give a year only where one is written on the paper (a two-digit year as
+  written: 16/12/26). docDate and the From / To dates are normally written with a year: read it. The Date & Time
+  beside each signature is often written without a year ("16/12 - 9:00 AM"): give it as DD/MM HH:MM. Never add,
+  guess or change a year.
+- Times as written, converted to 24 h (9:00 AM = 09:00, 4 PM = 16:00). Read every date from its own place on
   the paper, digit by digit, and never copy or adjust one date to agree with another: the dates are compared
   afterwards, so a date read on its own is what is wanted even when it differs. 0 and 2, 1 and 7, 3 and 8 look
   alike in handwriting. A 1 written close to the next digit, or touching a printed line or box border, is still
@@ -114,7 +118,8 @@ Codes:
   of one photo together as one page: a row that shows in two strips is ONE row, so list it once.
 - One more image may show the upper left part of the first page enlarged. When the Date / Time line is in it, read
   dateFrom, dateTo, timeFrom, timeTo and location from that image.
-- Another image may show the top right corner of the first page enlarged: read docDate from it.
+- Another image may show the top right corner of the first page enlarged. When the "Date:-" box is in it, read
+  docDate from it; otherwise read docDate from the page itself.
 
 Rules:
 - Transcribe only what is on the paper. Never invent, infer or complete a value. Blank = null (and not unreadable).
@@ -171,18 +176,36 @@ def _fv(d: Any) -> tuple[Any, float]:
     return d, 0.5 if d not in (None, "") else 0.0
 
 
+_NO_YEAR = re.compile(r"^(\d{1,2})\s*[/.\-|]\s*(\d{1,2})$")
+
+
 def _date(s: Any) -> str | None:
-    """'05/12/2026' / '5-12-26' → '2026-12-05'."""
+    """'05/12/2026' / '5-12-26' → '2026-12-05'. Written with no year, '16/12' → '--12-16' (ISO 8601's
+    date without a year): build_review gives it its year from the permit's other dates."""
     s = base._clean_str(s, 20)
     if not s:
         return None
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y", "%Y-%m-%d"):
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y", "%d.%m.%y", "%Y-%m-%d"):
         try:
             d = datetime.strptime(s, fmt)
         except ValueError:
             continue
         return d.strftime("%Y-%m-%d") if 2000 <= d.year <= 2100 else None
+    m = _NO_YEAR.match(s)
+    if m:
+        day, month = int(m.group(1)), int(m.group(2))
+        try:
+            date(2000, month, day)  # a leap year: 29/02 is a date
+        except ValueError:
+            return None
+        return f"--{month:02d}-{day:02d}"
     return None
+
+
+def _no_year(s: Any) -> tuple[int, int] | None:
+    """(day, month) of a date kept without a year ('--12-16...'), else None."""
+    m = re.match(r"^--(\d{2})-(\d{2})", str(s or ""))
+    return (int(m.group(2)), int(m.group(1))) if m else None
 
 
 def _time(s: Any) -> str | None:
@@ -205,12 +228,13 @@ def _dt_local(date: str | None, time: str | None) -> str | None:
 
 
 def _signed_dt(s: Any) -> str | None:
+    """'16/12/2026 09:00' → '2026-12-16T09:00'; '16/12 - 4:00 PM' → '--12-16T16:00' (no year written)."""
     s = base._clean_str(s, 40)
     if not s:
         return None
-    parts = s.replace(",", " ").split()
+    parts = [p for p in s.replace(",", " ").split() if p not in ("-", "–", "@", "at")]
     d = _date(parts[0]) if parts else None
-    t = _time(parts[1]) if len(parts) > 1 else None
+    t = (_time(" ".join(parts[1:3])) or _time(parts[1])) if len(parts) > 1 else None
     return _dt_local(d, t) if d and t else (f"{d}T00:00" if d else None)
 
 
@@ -489,10 +513,103 @@ _SIGNED_BOXES = (("declaration", "receiver", "Permit Receiver"), ("declaration",
 
 
 def _misread_digit(read: date, true: date) -> bool:
-    """Could `true` have been read as `read`? One digit differs, and it is a look-alike or
-    it moves the date by ten days or more (11 -> 21), which no permit of 8 hours does."""
+    """Could `true` have been read as `read`? One digit of the day or month differs, and it is a
+    look-alike or it moves the date by ten days or more (11 -> 21), which no permit of 8 hours
+    does. Never the year: settle_years decides that (paper 03: a From of 2026 was "corrected" to
+    the year 2025 the reader had made up for the signatures)."""
+    if read.year != true.year:
+        return False
     diff = [(a, b) for a, b in zip(_dmy(read), _dmy(true)) if a != b]
     return len(diff) == 1 and (abs((read - true).days) >= 10 or frozenset(diff[0]) in _LOOK_ALIKE)
+
+
+def _at(s: Any) -> datetime | None:
+    """'2026-12-16T09:00' → datetime; None for blank, a date without a year or junk."""
+    try:
+        return datetime.fromisoformat(str(s)[:16]) if s and len(str(s)) >= 16 else None
+    except ValueError:
+        return None
+
+
+def settle_years(front: dict[str, Any], today: str | None) -> tuple[dict[str, str], str | None]:
+    """Give every date on the paper its year, before any other date check.
+
+    1. A year read about a year away from today is a misread (or made up): paper 03 (PTW-JSL-HSR-00012,
+       2026-12-16) has "16/12 - 9:00 AM" in its signature boxes, the reader wrote 16/12/2025, and the
+       permit was saved valid on 17/12/2025. Only the year changes (jsl_cwp.year_fixed); an old paper
+       keeps its date.
+    2. A date written with no year ('--12-16' from _date) takes the year that puts it nearest the
+       permit's From date (else the header Date, else today). That is how the form is filled in, so it
+       is not pointed out.
+    Returns ({field: note} for corrected years, one warning for the review or None). The date as first
+    read is kept in front["readAs"] for the notes settle_dates writes."""
+    now = _day(today)
+    read_as: dict[str, str] = front.setdefault("readAs", {})
+    labels = {"docDate": "the Date at the top", "validFrom": "From", "validTo": "To"}
+    boxes = [(front[part][who], label) for part, who, label in _SIGNED_BOXES] + [(front["lotoConfirm"], "LOTO")]
+    notes: dict[str, str] = {}
+    changed: list[str] = []
+
+    def misread_year(value: Any) -> tuple[str, date, date] | None:
+        d = _day(value)
+        c = jsl_cwp.year_fixed(d, now) if d and now else None
+        return (c.isoformat() + str(value)[10:], d, c) if c else None
+
+    for key, label in labels.items():
+        if fixed := misread_year(front.get(key)):
+            front[key], old, new = fixed
+            read_as[key] = _dmy(old)
+            notes[key] = (f"Read as {_dmy(old)}, a year away from today: taken as {_dmy(new)}, the same day in "
+                          f"{new.year}. Check it against the paper.")
+            changed.append(f"{label} was read as {_dmy(old)}, taken as {_dmy(new)}")
+    for box, label in boxes:
+        if fixed := misread_year(box.get("at")):
+            box["at"], old, new = fixed
+            changed.append(f"the {label} signature was read as {_dmy(old)}, taken as {_dmy(new)}")
+
+    def with_year(value: Any, ref: date) -> Any:
+        dm = _no_year(value)
+        if not dm:
+            return value
+        d = jsl_cwp.year_for(dm[0], dm[1], ref)
+        return d.isoformat() + str(value)[7:] if d else None  # 29/02 with no leap year near: left blank
+
+    ref = _day(front.get("validFrom")) or _day(front.get("docDate")) or now or date.today()
+    front["validFrom"] = with_year(front.get("validFrom"), ref)
+    ref = _day(front.get("validFrom")) or ref
+    for key in ("docDate", "validTo"):
+        front[key] = with_year(front.get(key), ref)
+    for box, _ in boxes:
+        if box.get("at"):
+            box["at"] = with_year(box["at"], ref)
+    if not changed:
+        return notes, None
+    return notes, ("Year corrected (a paper permit is digitised days after it is written, not a year): "
+                   + "; ".join(changed) + ". Check it against the paper.")
+
+
+# A declaration is signed when the permit is issued, so it is signed on the day the permit starts at
+# about its From time, or the evening before an early start. A From a whole day away from the
+# signatures at the same clock time is the day misread (paper 03: From read as 17/12, the receiver,
+# issuer and area in-charge signed 16/12 at 9:00, 9:10 and 9:00 for 9:00 to 16:00).
+SLIP_GAP = timedelta(hours=16)  # From this far from every declaration signature ...
+SLIP_FIT = timedelta(hours=3)   # ... and this close to one of them on the signature day: the day is misread
+
+
+def _slipped_from(front: dict[str, Any], usual: date) -> datetime | None:
+    """The From date and time on the signature day `usual` when From was read a day off it, else None."""
+    vf = _at(front.get("validFrom"))
+    if vf is None or abs((vf.date() - usual).days) != 1:
+        return None
+    signed = [t for who in ("receiver", "issuer", "areaIncharge")
+              if (t := _at((front["declaration"].get(who) or {}).get("at")))
+              and t.date() == usual and (t.hour, t.minute) != (0, 0)]  # 00:00 = only a date was written
+    if not signed:
+        return None
+    moved = vf + (usual - vf.date())
+    if min(abs(vf - t) for t in signed) >= SLIP_GAP and min(abs(moved - t) for t in signed) <= SLIP_FIT:
+        return moved
+    return None
 
 
 def settle_dates(front: dict[str, Any]) -> tuple[dict[str, str], str | None]:
@@ -502,16 +619,21 @@ def settle_dates(front: dict[str, Any]) -> tuple[dict[str, str], str | None]:
     one paper are the same day, or the next one on a night shift. The reader takes each date on its
     own and can read 11/12 as 21/12 with full confidence (paper 0507, 2026-12-12: saved as
     21 Dec although every signature said 11 Dec). When at least two signatures agree on a day and
-    another date is one misread digit away from it, that day is filled in. Nothing is changed
+    another date is one misread digit away from it, that day is filled in. The header Date counts as
+    one more date here but is never changed (build_review compares it). A From a day away from the
+    signatures at the same clock time is the day misread too (_slipped_from). Nothing is changed
     silently: returns ({field: note} for validFrom / validTo, one warning for the review or None)."""
     boxes = [(front[part][who], label) for part, who, label in _SIGNED_BOXES]
     boxes.append((front["lotoConfirm"], "LOTO"))
     days = [d for box, _ in boxes if (d := _day(box.get("at")))]
+    if doc := _day(front.get("docDate")):
+        days.append(doc)
     if not days:
         return {}, None
     usual = max(sorted(set(days)), key=days.count)
     if days.count(usual) < 2 or days.count(usual) * 2 <= len([d for d in days if d != usual + timedelta(days=1)]):
         return {}, None
+    read_as = front.get("readAs") or {}
 
     def settled(d: date | None) -> date | None:
         if d is None or abs((d - usual).days) <= 1:
@@ -520,14 +642,31 @@ def settle_dates(front: dict[str, Any]) -> tuple[dict[str, str], str | None]:
 
     notes: dict[str, str] = {}
     changed: list[str] = []
+    if moved := _slipped_from(front, usual):
+        read_from = _at(front["validFrom"])
+        shift = moved - read_from
+        first = min(t for who in ("receiver", "issuer", "areaIncharge")
+                    if (t := _at((front["declaration"].get(who) or {}).get("at"))) and t.date() == usual
+                    and (t.hour, t.minute) != (0, 0))
+        why = f"The declaration on the paper is signed on {_dmy(usual)} at {first:%H:%M}"
+        for key, label in (("validFrom", "From"), ("validTo", "To")):
+            at = _at(front.get(key))
+            # To moves with From when it was read on From's day or the next one (a night shift keeps its shape).
+            if at is None or not 0 <= (at.date() - read_from.date()).days <= 1:
+                continue
+            was = read_as.get(key) or _dmy(at.date())
+            front[key] = (at + shift).strftime("%Y-%m-%dT%H:%M")
+            notes[key] = f"Read as {was}. {why}, so {_dmy((at + shift).date())} is filled in. Check it against the paper."
+            changed.append(f"{label} was read as {was}")
     for key, label in (("validFrom", "From"), ("validTo", "To")):
         read = _day(front.get(key))
         true = settled(read)
         if read and true:
+            was = read_as.get(key) or _dmy(read)
             front[key] = true.isoformat() + front[key][10:]
-            notes[key] = (f"Read as {_dmy(read)}. The signatures on the paper say {_dmy(usual)}, so {_dmy(true)} is "
+            notes[key] = (f"Read as {was}. The signatures on the paper say {_dmy(usual)}, so {_dmy(true)} is "
                           "filled in. Check it against the paper.")
-            changed.append(f"{label} was read as {_dmy(read)}")
+            changed.append(f"{label} was read as {was}")
     for box, label in boxes:
         read = _day(box.get("at"))
         true = settled(read)
@@ -575,7 +714,10 @@ def date_doubts(front: dict[str, Any], today: str | None) -> tuple[dict[str, str
 def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, today: str | None = None) -> dict[str, Any]:
     """Front + back + masters → what the review screen edits and import_paper takes.
     `today` (plant-local YYYY-MM-DD) lets the dates be sanity-checked."""
-    date_notes, date_fix = settle_dates(front)  # before anything takes a date from the form
+    # Before anything takes a date from the form: every date gets its year, then a misread day is settled.
+    year_notes, year_fix = settle_years(front, today)
+    date_notes, date_fix = settle_dates(front)
+    date_notes = {**year_notes, **date_notes}
     warnings: list[str] = list(front.get("warnings") or [])
     conf = front["conf"]
     unread = set(front.get("unreadable") or [])
@@ -619,8 +761,9 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
     for k in ("validFrom", "validTo"):  # shown as "On the paper: ..." beside the box: day first, like the paper
         d, value = _day(fields[k]["value"]), fields[k]["value"]
         fields[k]["text"] = None if k in date_notes or d is None else f"{_dmy(d)} {value[11:]}"
-    if date_fix:
-        warnings.insert(0, date_fix)
+    for fix in (date_fix, year_fix):
+        if fix:
+            warnings.insert(0, fix)
     # The header Date is never corrected from the other dates: when every date on the page was
     # misread the same way, it is the one that shows it (paper 12546: 14/12 read as 04/12 throughout).
     start = _day(front.get("validFrom"))
@@ -785,7 +928,7 @@ def build_review(front: dict[str, Any], back: dict[str, Any], m: base.Masters, t
         "unreadable": sorted(unread),
         "flagged": flagged,
         "warnings": warnings,
-        "dateCorrection": date_fix,
+        "dateCorrection": " ".join(f for f in (year_fix, date_fix) if f) or None,
         "notes": front.get("notes"),
     }
 

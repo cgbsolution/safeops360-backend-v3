@@ -194,25 +194,40 @@ def pin_positions(polygon: list[dict[str, float]], n: int) -> list[tuple[float, 
     return out
 
 
-def pack_lanes(bars: list[dict[str, Any]], max_lanes: int = MAX_LANES) -> tuple[list[dict[str, Any]], int]:
-    """Greedy interval packing into ≤ max_lanes lanes. Returns (placed, hidden)."""
-    lane_end: list[datetime] = []
-    placed, hidden = [], 0
-    for b in sorted(bars, key=lambda x: x["_start"]):
-        for i, end in enumerate(lane_end):
-            if b["_start"] >= end:
-                lane_end[i] = b["_end"]
-                b["lane"] = i
-                break
+# Which bars get a lane first when a row is crowded. Active work always gets one: before,
+# the oldest bars won, so a few long overruns (JSL-HSR: paper permits from 2024 never closed)
+# filled every lane and that day's active permits were only counted in "+N" (2026-12-17).
+LANE_PRIORITY = {"active": 0, "overrun": 1, "scheduled": 2, "closed": 3}
+
+
+def pack_lanes(bars: list[dict[str, Any]], max_lanes: int = MAX_LANES) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pack a row's bars into lanes: active bars first and never left out (they may open
+    more than max_lanes lanes), then overrun, scheduled and closed bars, which fill free
+    room but never open a lane past max_lanes. Returns (placed, more): `more` is what did
+    not fit, packed into the lanes below, for a row the page lets the user expand."""
+    lanes: list[list[tuple[datetime, datetime]]] = []
+
+    def fits(lane: list[tuple[datetime, datetime]], b: dict[str, Any]) -> bool:
+        return all(b["_end"] <= s or b["_start"] >= e for s, e in lane)
+
+    def put(b: dict[str, Any], i: int) -> None:
+        if i == len(lanes):
+            lanes.append([])
+        lanes[i].append((b["_start"], b["_end"]))
+        b["lane"] = i
+
+    placed, more = [], []
+    for b in sorted(bars, key=lambda x: (LANE_PRIORITY.get(x.get("kind"), 9), x["_start"])):
+        i = next((i for i, lane in enumerate(lanes) if fits(lane, b)), len(lanes))
+        if i < len(lanes) or i < max_lanes or b.get("kind") == "active":
+            put(b, i)
+            placed.append(b)
         else:
-            if len(lane_end) < max_lanes:
-                lane_end.append(b["_end"])
-                b["lane"] = len(lane_end) - 1
-            else:
-                hidden += 1
-                continue
-        placed.append(b)
-    return placed, hidden
+            more.append(b)
+    shown = len(lanes)
+    for b in sorted(more, key=lambda x: x["_start"]):
+        put(b, next((i for i in range(shown, len(lanes)) if fits(lanes[i], b)), len(lanes)))
+    return placed, more
 
 
 # ── sections ─────────────────────────────────────────────────────────────────
@@ -426,11 +441,17 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
             kind, end = "overrun", now
         elif p.status in RUNNING_STATUSES and p.validFrom <= now:
             kind, end = "active", p.validTo
+        elif p.status in WORKING_STATUSES:
+            # Working before its validity starts (00033: activated 17 Dec, valid from 18 Dec):
+            # still work on site now, so it is drawn from when it went active.
+            kind, end = "active", p.validTo
         elif p.status in ("WORK_COMPLETED", "HANDBACK_INSPECTION"):
             kind, end = "active", p.workCompletedAt or p.validTo
         else:
             kind, end = "scheduled", p.validTo
         start = p.validFrom
+        if kind == "active" and start > now:
+            start = min(p.activatedAt or now, now)
         if end <= w0 or start >= w1:
             continue
         rows[p.areaId].append({
@@ -441,10 +462,11 @@ def build(snap: Snapshot, ex: Extras) -> dict[str, Any]:
     zone_order = {z.id: (z.sortOrder if z.sortOrder is not None else 9999, z.name) for z in snap.zones}
     timeline = []
     for aid in sorted(rows, key=lambda a: zone_order.get(a, (99999, name(a or "", "~")))):
-        placed, hidden = pack_lanes(rows[aid])
-        for b in placed:
+        placed, more = pack_lanes(rows[aid])
+        for b in placed + more:
             b.pop("_start"), b.pop("_end")
-        timeline.append({"areaId": aid, "areaName": name(aid or "", "Unassigned"), "bars": placed, "hidden": hidden})
+        timeline.append({"areaId": aid, "areaName": name(aid or "", "Unassigned"), "bars": placed,
+                         "hidden": len(more), "more": more})
 
     # ── type mix (on site now: working + expired-open) ──
     on_site = [p for p in permits if (p.status in WORKING_STATUSES and is_open(p)) or expired_open(p, now)]

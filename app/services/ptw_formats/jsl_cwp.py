@@ -1110,6 +1110,45 @@ def header_date_issue(valid_from: datetime | None, doc_date: str | None, *, chec
                                     "that you have checked the dates against the paper.", blocking=True, code="HEADER_DATE")
 
 
+# ── the year of a handwritten date ─────────────────────────────────────────
+# Paper 03 (PTW-JSL-HSR-00012, digitised 2026-12-16) was saved valid on 17/12/2025: the signature
+# boxes say "16/12 - 9:00 AM" with no year, the reader filled in 2025, and the start date followed
+# them. A paper permit is digitised within days or weeks of being written, so a date about a year
+# away from the day it is read has its year misread (or made up), never a permit a year old.
+YEAR_DOUBT_DAYS = 180   # further than this from the reference day, the year of a date is in doubt
+YEAR_WINDOW_PAST = 180  # a corrected year must put the date at most this many days before the reference day
+YEAR_WINDOW_AHEAD = 2   # ... or this many after it
+
+
+def year_fixed(d: date, ref: date) -> date | None:
+    """`d` in the year it was surely written, or None when its own year is believable. Only the
+    year changes: the day and month are as read. An old paper keeps its date (read 10/11/2026 on
+    17/12/2026 stays 10/11/2026); only a date half a year or more from `ref` whose day and month
+    fit the days around `ref` in a neighbouring year is moved (17/12/2025 → 17/12/2026)."""
+    if abs((d - ref).days) <= YEAR_DOUBT_DAYS:
+        return None
+    for y in (ref.year, ref.year - 1, ref.year + 1):
+        try:
+            c = d.replace(year=y)
+        except ValueError:  # 29 February in a year without one
+            continue
+        if -YEAR_WINDOW_PAST <= (c - ref).days <= YEAR_WINDOW_AHEAD:
+            return c
+    return None
+
+
+def year_for(day: int, month: int, ref: date) -> date | None:
+    """A date written with no year ("16/12"): the year that puts it nearest `ref` (the permit's own
+    date, else today), so 31/12 read on 2 January is the old year and 01/01 on 31 December the new."""
+    cands = []
+    for y in (ref.year - 1, ref.year, ref.year + 1):
+        try:
+            cands.append(date(y, month, day))
+        except ValueError:
+            continue
+    return min(cands, key=lambda c: abs((c - ref).days)) if cands else None
+
+
 def errors(issues: list[Issue]) -> list[Issue]:
     return [i for i in issues if i.severity == "error"]
 

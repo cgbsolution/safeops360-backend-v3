@@ -36,7 +36,7 @@ without a format, and survive a missing PermitFormRecord table):
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -548,6 +548,52 @@ def duplicate_message(serial: Any, dup: Permit, *, closed_paper: bool = False) -
 PAPER_DEFAULT_HOURS = 8
 
 
+def _utcnow() -> datetime:
+    """The clock import_paper goes by (tests pin it: a paper's year is judged against it)."""
+    return datetime.now(timezone.utc)
+
+
+def settle_paper_year(vf: datetime | None, vt: datetime | None, doc_date: Any, sigs: dict[str, Any],
+                      now: datetime) -> tuple[datetime | None, datetime | None, list[str]]:
+    """A year read wrongly is never recorded. Paper 03 (PTW-JSL-HSR-00012, 2026-12-16) was saved valid
+    on 17/12/2025: its signature dates carry no year, the reader made up 2025, and the review went
+    through with it although the Date at the top said 16/12/2026. Against the Date at the top of the
+    paper (else today), a From, To or signature date about a year away gets the year it was written in
+    (jsl_cwp.year_fixed: only the year changes; an old paper keeps its date). From and To move
+    together. In place for `sigs`; every change is a note kept on the permit."""
+    try:
+        doc = date.fromisoformat(str(doc_date)[:10]) if doc_date else None
+    except ValueError:
+        doc = None
+    ref = doc or now.astimezone(LOCAL_TZ).date()
+    against = f"the Date at the top of the paper ({ref:%d/%m/%Y})" if doc else f"today ({ref:%d/%m/%Y})"
+    notes: list[str] = []
+
+    def fixed(when: datetime) -> tuple[datetime, date, date] | None:
+        day = when.astimezone(LOCAL_TZ).date()
+        c = jsl_cwp.year_fixed(day, ref)
+        return (when + (c - day), day, c) if c else None
+
+    if vf is not None and (f := fixed(vf)):
+        vf, was, new = f
+        if vt is not None:
+            vt = vt + (new - was)
+        notes.append(f"The From date on the form was {was:%d/%m/%Y}, a year away from {against}; recorded as "
+                     f"{new:%d/%m/%Y} with the same times.")
+    elif vt is not None and (f := fixed(vt)):
+        vt, was, new = f
+        notes.append(f"The To date on the form was {was:%d/%m/%Y}, a year away from {against}; recorded as "
+                     f"{new:%d/%m/%Y}.")
+    for key, label in (*jsl_cwp.DECLARATION_KEYS, *jsl_cwp.CLOSURE_SIGNATURE_KEYS, ("lotoConfirm", "LOTO confirmation")):
+        s = sigs.get(key)
+        when = parse_dt(s.get("at")) if isinstance(s, dict) else None
+        if when is not None and (f := fixed(when)):
+            sigs[key] = {**s, "at": f[0].astimezone(LOCAL_TZ).strftime("%Y-%m-%dT%H:%M")}
+            notes.append(f"{label} date on the form was {f[1]:%d/%m/%Y}, a year away from {against}; recorded as "
+                         f"{f[2]:%d/%m/%Y}.")
+    return vf, vt, notes
+
+
 def settle_paper_window(vf: datetime | None, vt: datetime | None, sigs: dict[str, Any],
                         now: datetime) -> tuple[datetime, datetime, list[str]]:
     """From / To for a paper permit, which is recorded whatever the form holds (client, 2026-12-16:
@@ -611,7 +657,7 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     # Nothing on the form stops a paper permit being recorded (client, 2026-12-16: "only pop up
     # alerts, no breaker"). The page shows every gap as an alert before it is sent; here each gap
     # is recorded as it is, or filled in where the permit needs a value, and noted on the permit.
-    now = datetime.now(timezone.utc)
+    now = _utcnow()
     notes: list[str] = []
     rec = jsl_cwp.clean_record(body.get("record"))
     sigs_in = body.get("signatures") if isinstance(body.get("signatures"), dict) else {}
@@ -634,10 +680,13 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     # recorded with everything on the paper straight as CLOSED (never open) and tagged late
     # submitted (client, 2026-12-11). A closure time later than now is a misread: not recorded.
     late = stage == "CLOSED"
+    # A year about a year off the paper's own Date (else today) is a misread: never recorded (paper 03).
+    vf, vt, year_notes = settle_paper_year(parse_dt(body.get("validFrom")), parse_dt(body.get("validTo")),
+                                           rec.get("docDate"), sigs_in, now)
+    notes += year_notes
     if late:
         notes += drop_future_closure_times(sigs_in, now)
-    vf, vt, window_notes = settle_paper_window(parse_dt(body.get("validFrom")), parse_dt(body.get("validTo")),
-                                               sigs_in, now)
+    vf, vt, window_notes = settle_paper_window(vf, vt, sigs_in, now)
     notes += window_notes
     rebase_gas_dates(rec["gasLog"], vf)
     work_description, wd_note = paper_work_description(body.get("workDescription"), body.get("paperSerialNo"))
@@ -690,7 +739,7 @@ async def import_paper(db: AsyncSession, user: User, body: dict[str, Any]) -> di
     def sig_at(key: str, fallback: datetime) -> datetime:
         return parse_dt((sigs_in.get(key) or {}).get("at")) or fallback
 
-    end_default = min(vt, datetime.now(timezone.utc))
+    end_default = min(vt, now)
     signatures: dict[str, Any] = {}
     for key, role in SIGNATURE_ROLE.items():
         if (sigs_in.get(key) or {}).get("signed"):

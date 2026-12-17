@@ -498,8 +498,41 @@ def test_an_auto_layout_shows_permits_with_no_area_under_location_not_specified(
 
 def test_pack_lanes_caps_at_three():
     bars = [{"_start": NOW, "_end": NOW + H} for _ in range(5)]
-    placed, hidden = pack_lanes(bars)
-    assert len(placed) == 3 and hidden == 2 and {b["lane"] for b in placed} == {0, 1, 2}
+    placed, more = pack_lanes(bars)
+    assert len(placed) == 3 and len(more) == 2 and {b["lane"] for b in placed} == {0, 1, 2}
+    # What did not fit is still packed, in lanes below the shown ones, for an expanded row.
+    assert sorted(b["lane"] for b in more) == [3, 4]
+
+
+def test_pack_lanes_active_first_and_never_left_out():
+    """JSL-HSR 2026-12-17: nine overruns from 2024 onwards filled the three lanes and the
+    day's active permits only showed as '+9'."""
+    overruns = [{"permitId": f"o{i}", "kind": "overrun", "_start": NOW - (400 - i) * 24 * H, "_end": NOW}
+                for i in range(9)]
+    active = [{"permitId": f"a{i}", "kind": "active", "_start": NOW - (i + 1) * H, "_end": NOW + 3 * H}
+              for i in range(4)]
+    placed, more = pack_lanes(overruns + active)
+    assert {b["permitId"] for b in placed} == {"a0", "a1", "a2", "a3"}  # 4 lanes: active may pass the cap
+    assert {b["lane"] for b in placed} == {0, 1, 2, 3}
+    assert len(more) == 9 and min(b["lane"] for b in more) == 4
+    # Other kinds still fill room left in a lane, and still open lanes up to the cap.
+    placed, more = pack_lanes([
+        {"permitId": "a", "kind": "active", "_start": NOW, "_end": NOW + 2 * H},
+        {"permitId": "c", "kind": "closed", "_start": NOW - 3 * H, "_end": NOW - H},
+        {"permitId": "o", "kind": "overrun", "_start": NOW - 5 * H, "_end": NOW + H},
+    ])
+    assert {b["permitId"]: b["lane"] for b in placed} == {"a": 0, "o": 1, "c": 0} and more == []
+
+
+def test_timeline_shows_permit_working_before_its_validity():
+    """00033 on JSL-HSR: active since today, validity stored as tomorrow (a scan date slip).
+    It is work on site now, so it is drawn from when it went active."""
+    day0, day1 = local_day(NOW)
+    p = permit(validFrom=day1 + 2 * H, validTo=day1 + 10 * H, activatedAt=NOW - 3 * H)
+    (row,) = build(snap([p]), _extras())["timeline"]
+    (bar,) = row["bars"]
+    assert bar["kind"] == "active" and bar["start"] == (NOW - 3 * H).isoformat()
+    assert row["hidden"] == 0 and row["more"] == []
 
 
 def test_shifts():

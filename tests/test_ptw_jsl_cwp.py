@@ -1199,7 +1199,10 @@ def test_dates_that_agree_or_are_really_different_are_left_alone():
     assert r["dateCorrection"] is None and r["fields"]["validFrom"]["status"] == "ok"
     assert r["fields"]["validFrom"]["text"] == "11/12/2026 12:30"
     # Signed the evening before: not a misread.
-    r = _reviewed(_dated("12/12/2026", "12/12/2026", closed=None))
+    raw = _dated("12/12/2026", "12/12/2026", closed=None)
+    for i, box in enumerate(raw["declaration"].values()):
+        box["at"] = f"11/12/2026 19:1{i}"
+    r = _reviewed(raw)
     assert r["dateCorrection"] is None and r["validFrom"] == "2026-12-12T12:30"
     # Two digits apart: pointed out, not changed.
     r = _reviewed(_dated("25/12/2026", "25/12/2026", closed=None))
@@ -1273,3 +1276,108 @@ def test_header_date_issue_blocks_until_the_dates_are_checked():
     assert jsl_cwp.clean_record({"docDate": "14/12/2026"})["docDate"] is None
 
 
+# ── paper 03 / PTW-JSL-HSR-00012 (2026-12-16): saved valid on 17/12/2025 ──
+# The paper is dated 16/12/26 (top and From / To), 9 to 16 hrs; the signature boxes say "16/12 - 9:00 AM"
+# with no year. The reader made up 2025 for them and the From followed.
+def test_the_year_of_a_date():
+    from datetime import date
+    fixed = jsl_cwp.year_fixed
+    assert fixed(date(2025, 12, 17), date(2026, 12, 16)) == date(2026, 12, 17)
+    assert fixed(date(2027, 12, 16), date(2026, 12, 16)) == date(2026, 12, 16)
+    assert fixed(date(2025, 12, 30), date(2027, 1, 2)) == date(2026, 12, 30)
+    # An old paper keeps its date: only a date about a year away is a misread year.
+    assert fixed(date(2026, 11, 10), date(2026, 12, 17)) is None
+    assert fixed(date(2026, 3, 10), date(2026, 12, 17)) is None
+    assert fixed(date(2026, 12, 30), date(2027, 1, 2)) is None  # December's paper read in January
+    # Written with no year: the year that puts it nearest the permit's own date.
+    year_for = jsl_cwp.year_for
+    assert year_for(16, 12, date(2026, 12, 16)) == date(2026, 12, 16)
+    assert year_for(31, 12, date(2027, 1, 2)) == date(2026, 12, 31)
+    assert year_for(1, 1, date(2026, 12, 31)) == date(2027, 1, 1)
+
+
+@pytest.mark.parametrize("raw,want", [("16/12", "--12-16"), ("16.12", "--12-16"), ("5-1", "--01-05"),
+                                      ("29/02", "--02-29"), ("31/02", None), ("16/13", None)])
+def test_scan_date_written_without_a_year(raw, want):
+    assert jsl_scan._date(raw) == want
+
+
+@pytest.mark.parametrize("raw,want", [("16/12 - 9:00 AM", "--12-16T09:00"), ("16/12 4:00 PM", "--12-16T16:00"),
+                                      ("16/12/26 09:00", "2026-12-16T09:00"), ("16/12/2026", "2026-12-16T00:00"),
+                                      ("16/12 09:10", "--12-16T09:10")])
+def test_signature_date_and_time(raw, want):
+    assert jsl_scan._signed_dt(raw) == want
+
+
+def _paper03(frm: str = "16/12/26", to: str | None = "16/12/26", *, signed=("16/12 09:00", "16/12 09:10", "16/12 09:00"),
+             doc: str | None = "16/12/26") -> dict:
+    who = ("receiver", "issuer", "areaIncharge")
+    return _front_raw(
+        serialNo={"v": "03", "c": 0.9}, docDate={"v": doc, "c": 0.8},
+        dateFrom={"v": frm, "c": 0.8}, dateTo={"v": to, "c": 0.8},
+        timeFrom={"v": "09:00", "c": 0.8}, timeTo={"v": "16:00", "c": 0.8},
+        declaration={k: {"name": f"N {k}", "signed": True, "at": at} for k, at in zip(who, signed)},
+        closure={"items": {}})
+
+
+def test_paper03_signature_dates_without_a_year_take_the_permits_year():
+    r = _reviewed(_paper03(), today="2026-12-16")
+    assert (r["validFrom"], r["validTo"]) == ("2026-12-16T09:00", "2026-12-16T16:00")
+    assert [r["signatures"][k]["at"] for k in ("receiver", "issuer", "areaIncharge")] == \
+        ["2026-12-16T09:00", "2026-12-16T09:10", "2026-12-16T09:00"]
+    assert r["record"]["docDate"] == "2026-12-16" and r["dateCorrection"] is None
+    assert r["fields"]["validFrom"]["status"] == "ok"
+    # The gas reading takes the permit's day.
+    assert r["record"]["gasLog"][0]["at"] == "2026-12-16T08:45"
+
+
+def test_paper03_as_the_live_reader_read_it():
+    """From 17/12/2025, signatures 16/12/2025, no header Date: what was saved on 2026-12-16."""
+    raw = _paper03("17/12/2025", "17/12/2025", doc=None,
+                   signed=("16/12/2025 09:00", "16/12/2025 10:00", "16/12/2025 00:00"))
+    r = _reviewed(raw, today="2026-12-16")
+    assert (r["validFrom"], r["validTo"]) == ("2026-12-16T09:00", "2026-12-16T16:00")
+    assert [r["signatures"][k]["at"] for k in ("receiver", "issuer", "areaIncharge")] == \
+        ["2026-12-16T09:00", "2026-12-16T10:00", "2026-12-16T00:00"]
+    # Never silent: what was read is on the field, and the review says both what and why.
+    assert r["fields"]["validFrom"]["status"] == "low" and "Read as 17/12/2025" in r["fields"]["validFrom"]["note"]
+    assert "signed on 16/12/2026 at 09:00" in r["fields"]["validFrom"]["note"]
+    assert "Read as 17/12/2025" in r["fields"]["validTo"]["note"] and r["fields"]["validTo"]["text"] is None
+    assert any(w.startswith("Year corrected") and "From was read as 17/12/2025" in w for w in r["warnings"])
+    assert "Year corrected" in r["dateCorrection"]
+    # Only the year made up for the signatures was read, a From of 2026: the year stays 2026.
+    raw = _paper03("17/12/2026", "17/12/2026", doc=None, signed=("16/12/2025 09:00",) * 3)
+    r = _reviewed(raw, today="2026-12-16")
+    assert (r["validFrom"], r["validTo"]) == ("2026-12-16T09:00", "2026-12-16T16:00")
+
+
+def test_an_older_paper_keeps_its_own_date():
+    raw = _paper03("10/12/26", "10/12/26", doc="10/12/26", signed=("10/12 09:00", "10/12 09:10", "10/12 09:05"))
+    r = _reviewed(raw, today="2026-12-17")
+    assert (r["validFrom"], r["validTo"]) == ("2026-12-10T09:00", "2026-12-10T16:00")
+    assert r["signatures"]["issuer"]["at"] == "2026-12-10T09:10" and r["dateCorrection"] is None
+    assert r["fields"]["validFrom"]["note"] == "Check the date: 10/12/2026 is 7 days before today."
+    # Written in December, read in January: still December's year.
+    raw = _paper03("30/12", None, doc=None, signed=("30/12 08:50",) * 3)
+    r = _reviewed(raw, today="2027-01-02")
+    assert r["validFrom"] == "2026-12-30T09:00" and r["signatures"]["receiver"]["at"] == "2026-12-30T08:50"
+
+
+def test_a_from_date_a_day_off_the_signatures_at_the_same_time():
+    # The day before the signatures (15 read for 16): also the day misread.
+    r = _reviewed(_paper03("15/12/26", "15/12/26"), today="2026-12-16")
+    assert (r["validFrom"], r["validTo"]) == ("2026-12-16T09:00", "2026-12-16T16:00")
+    assert "Read as 15/12/2026" in r["fields"]["validFrom"]["note"]
+    # A night shift starts the evening it is signed and ends the next morning: left alone.
+    raw = _paper03("16/12/26", "17/12/26", signed=("16/12 21:45", "16/12 21:50", "16/12 21:50"))
+    raw["timeFrom"], raw["timeTo"] = {"v": "22:00", "c": 0.9}, {"v": "06:00", "c": 0.9}
+    r = _reviewed(raw, today="2026-12-17")
+    assert (r["validFrom"], r["validTo"]) == ("2026-12-16T22:00", "2026-12-17T06:00") and r["dateCorrection"] is None
+    # Signed the evening before an early start: left alone.
+    raw = _paper03("17/12/26", "17/12/26", doc="16/12/26", signed=("16/12 20:00", "16/12 20:10", "16/12 20:05"))
+    raw["timeFrom"] = {"v": "06:00", "c": 0.9}
+    r = _reviewed(raw, today="2026-12-17")
+    assert r["validFrom"] == "2026-12-17T06:00" and r["dateCorrection"] is None
+    # Only a date in the signature boxes (no time): nothing to judge by, left alone.
+    r = _reviewed(_paper03("17/12/26", "17/12/26", doc=None, signed=("16/12",) * 3), today="2026-12-17")
+    assert r["validFrom"] == "2026-12-17T09:00"

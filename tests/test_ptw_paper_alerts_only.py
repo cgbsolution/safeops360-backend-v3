@@ -117,6 +117,7 @@ def importer(monkeypatch):
                      ("_apply_paper_state", apply_paper_state)):
         monkeypatch.setattr(fmt, name, fn)
     monkeypatch.setattr(ptw_router, "create_permit_record", create_permit_record)
+    monkeypatch.setattr(fmt, "_utcnow", lambda: NOW)  # a paper's year is judged against the clock
     monkeypatch.setattr(workflow_engine, "initiate_at", initiate_at)
     monkeypatch.setattr(workflow_engine, "complete_on_paper", complete_on_paper)
     return seen
@@ -176,7 +177,7 @@ async def test_one_account_in_two_roles_keeps_the_first_link(importer, monkeypat
 
 
 async def test_a_closure_time_later_than_now_is_dropped_with_a_note(importer):
-    later = (datetime.now(timezone.utc) + timedelta(hours=3)).astimezone(IST).strftime("%Y-%m-%dT%H:%M")
+    later = (NOW + timedelta(hours=3)).astimezone(IST).strftime("%Y-%m-%dT%H:%M")
     body = _paper_body(signatures={**_paper_body()["signatures"],
                                    "closureAreaIncharge": {"signed": True, "at": later}})
     out = await fmt.import_paper(FakeDb(), USER, body)
@@ -281,3 +282,41 @@ async def test_complete_closed_paper_closes_with_no_notes(closer):
     assert out["warnings"] == [] and "notes" not in row.data["closedFromPaper"]
     assert [a.step for a in db.added if type(a).__name__ == "PermitApproval" and a.step == "CLOSURE"] == ["CLOSURE"]
     assert permit.outcome.value == "COMPLETED"
+
+
+# ── paper 03 / PTW-JSL-HSR-00012 (2026-12-16): saved valid on 17/12/2025 ──
+def test_settle_paper_year():
+    vf, vt = datetime(2025, 12, 17, 9, 0, tzinfo=IST), datetime(2025, 12, 17, 16, 0, tzinfo=IST)
+    sigs = {"receiver": {"signed": True, "at": "2026-12-16T09:00"}, "issuer": {"signed": True, "at": "2025-12-16T16:00"},
+            "areaIncharge": {"signed": True, "at": "2025-12-16T00:00"}}
+    a, b, notes = fmt.settle_paper_year(vf, vt, "2026-12-16", sigs, NOW)
+    assert (a, b) == (datetime(2026, 12, 17, 9, 0, tzinfo=IST), datetime(2026, 12, 17, 16, 0, tzinfo=IST))
+    assert sigs["issuer"]["at"] == "2026-12-16T16:00" and sigs["areaIncharge"]["at"] == "2026-12-16T00:00"
+    assert sigs["receiver"]["at"] == "2026-12-16T09:00"  # right as it was: untouched
+    assert len(notes) == 3 and "From date on the form was 17/12/2025" in notes[0]
+    assert "the Date at the top of the paper (16/12/2026)" in notes[0]
+    # No Date at the top: judged against today.
+    a, _, notes = fmt.settle_paper_year(vf, vt, None, {}, NOW)
+    assert a.year == 2026 and "today (16/12/2026)" in notes[0]
+    # Only To a year off.
+    a, b, notes = fmt.settle_paper_year(vt.replace(year=2026), vt, None, {}, NOW)
+    assert b == datetime(2026, 12, 17, 16, 0, tzinfo=IST) and "To date" in notes[0]
+    # An older paper keeps its date; blanks stay blank.
+    old = datetime(2026, 11, 20, 9, 0, tzinfo=IST)
+    assert fmt.settle_paper_year(old, old + timedelta(hours=7), "2026-11-20", {}, NOW) == (old, old + timedelta(hours=7), [])
+    assert fmt.settle_paper_year(None, None, None, {"receiver": {"at": None}}, NOW) == (None, None, [])
+
+
+async def test_a_permit_a_year_off_its_paper_is_recorded_in_the_papers_year(importer):
+    body = _paper_body(record={"workTypes": ["HOT_WORK"], "docDate": "2026-12-16"},
+                       validFrom="2025-12-16T09:00", validTo="2025-12-16T16:00",
+                       signatures={"receiver": {"signed": True, "writtenName": "Siddharth", "at": "2025-12-16T09:00"},
+                                   "issuer": {"signed": True, "writtenName": "Ganta Naresh", "at": "2025-12-16T09:10"},
+                                   "areaIncharge": {"signed": True, "writtenName": "Nitin", "at": "2025-12-16T09:00"}})
+    out = await fmt.import_paper(FakeDb(), USER, body)
+    p = importer["payload"]
+    assert (p.validFrom, p.validTo) == (datetime(2026, 12, 16, 9, 0, tzinfo=IST), datetime(2026, 12, 16, 16, 0, tzinfo=IST))
+    assert any("From date on the form was 16/12/2025" in w for w in out["warnings"])
+    assert not any("Date at the top of the paper is" in w for w in out["warnings"])  # From and the top Date agree now
+    assert importer["sigs"]["issuer"]["at"].startswith("2026-12-16")
+    assert body["validFrom"] == "2025-12-16T09:00"  # what was sent stays as sent (OCR Accuracy reads it)
