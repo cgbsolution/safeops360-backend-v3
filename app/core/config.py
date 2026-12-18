@@ -148,6 +148,12 @@ class Settings(BaseSettings):
     # Empty model = no second read (the main read's dates are used, still with the clock rules).
     ptw_scan_dates_model: str = "claude-opus-5-5"
     ptw_scan_dates_effort: str = "medium"
+    # JSL paper permits: the main read (tick boxes, names, persons, both sides; ptw_formats/jsl_scan.py).
+    # anthropic_model (Haiku 4.5) read paper 6869's tick boxes as Yes / Done nearly everywhere (2026-12-17).
+    # With this model the photos are first sorted (front / back) and turned upright, and go enlarged.
+    # Empty model = the old read: anthropic_model, photos as sent, no sorting.
+    ptw_scan_jsl_model: str = "claude-opus-5-5"
+    ptw_scan_jsl_effort: str = "medium"
     # Tool-loop iteration cap and per-turn output cap for Pattern B
     # agents. Surface here so the operations dashboard can tune them
     # without code edits.

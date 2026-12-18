@@ -668,6 +668,7 @@ def test_the_date_line_also_goes_enlarged_and_only_to_the_front_reading(monkeypa
 
     monkeypatch.setattr(base, "extract", fake)
     monkeypatch.setattr(jsl_scan.jsl_dates, "read_dates", fake_dates)
+    monkeypatch.setattr(jsl_scan, "reader", lambda: (None, None))  # the old read (the new one: test_ptw_jsl_reader.py)
     asyncio.run(jsl_scan.read_permit([page, back], today="2026-12-12", plant_name="JSL"))
     assert sent["dates"] == 2  # the whole pages go to the dates read
     # 6 strips + the date line + the top right corner (header Date), enlarged.

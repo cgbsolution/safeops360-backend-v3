@@ -24,15 +24,19 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import math
 import re
 import threading
+import time
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.services import ptw_scan as base
 from app.services.ptw_formats import jsl_cwp, jsl_dates
 
+log = logging.getLogger(__name__)
 LOW = base.LOW_CONFIDENCE
 # What the Control Center map calls a permit with no area of the plant.
 NOT_SPECIFIED = "Location not specified"
@@ -1044,7 +1048,22 @@ TILE_OVERLAP = 0.05       # of the page height, added above and below every cut
 _PARTS = {2: ("top half", "bottom half"), 3: ("top third", "middle third", "bottom third")}
 
 
-def _strips(f: base.ScanFile, rows: int) -> list[tuple[str, base.ScanFile]] | None:
+@dataclass(frozen=True)
+class TileSize:
+    edge: int        # longest side of a strip sent
+    pixels: int      # pixels in a strip at most
+    upscale: float   # how much a strip may be enlarged
+
+
+TILES = TileSize(1568, TILE_PIXELS, 1.0)  # the old read (anthropic_model): never enlarged
+# Paper 6869 (2026-12-17) was photographed at 960 x 1280. Its back side's Done / NA boxes, sent at that
+# size, were read 7-8 of 12 right by Opus 5.5 (NA ticks taken for Done); the same strips enlarged 2x,
+# 12 of 12 by Opus 5.5 and Sonnet 5.5, twice each. A model that sees 2576 px gets them up to that size.
+TILES_ENLARGED = TileSize(2576, 2_600_000, 2.0)
+TILES_ENLARGED_1568 = TileSize(1568, TILE_PIXELS, 2.0)  # a reader model that sees at most 1568 px
+
+
+def _strips(f: base.ScanFile, rows: int, size: TileSize = TILES) -> list[tuple[str, base.ScanFile]] | None:
     try:
         from PIL import Image, ImageOps  # noqa: PLC0415
 
@@ -1060,8 +1079,8 @@ def _strips(f: base.ScanFile, rows: int) -> list[tuple[str, base.ScanFile]] | No
     for i, part in enumerate(_PARTS[rows]):
         box = (0, max(0, h * i // rows - ov), w, min(h, h * (i + 1) // rows + ov))
         t = im.crop(box)
-        sc = min(1.0, math.sqrt(TILE_PIXELS / (t.width * t.height)), 1568 / max(t.size))
-        if sc < 1.0:
+        sc = min(size.upscale, math.sqrt(size.pixels / (t.width * t.height)), size.edge / max(t.size))
+        if sc != 1.0:
             t = t.resize((max(1, round(t.width * sc)), max(1, round(t.height * sc))), Image.LANCZOS)
         buf = io.BytesIO()
         t.save(buf, "JPEG", quality=88)
@@ -1069,14 +1088,15 @@ def _strips(f: base.ScanFile, rows: int) -> list[tuple[str, base.ScanFile]] | No
     return out
 
 
-def tile_photos(files: list[base.ScanFile], noun: str = "Photo") -> tuple[list[base.ScanFile], list[str]]:
+def tile_photos(files: list[base.ScanFile], noun: str = "Photo",
+                size: TileSize = TILES) -> tuple[list[base.ScanFile], list[str]]:
     """Photos → (images to send, a label for each). A PDF goes as it is."""
     if not TILE_IMAGES or not files or files[0].media_type == "application/pdf":
         return files, []
     out, labels = [], []
     n = len(files)
     for i, f in enumerate(files, 1):
-        strips = _strips(f, TILE_ROWS)
+        strips = _strips(f, TILE_ROWS, size)
         if not strips:
             out.append(f)
             labels.append(f"{noun} {i} of {n}:")
@@ -1194,17 +1214,25 @@ def prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str],
     return _prepare(files)[:4]  # type: ignore[return-value]
 
 
+def _page_images(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], bool]:
+    """The pages as images: a PDF rendered (rendered = True), or the photos. Empty for a PDF that
+    does not render: it then goes to the model as a document."""
+    if files and files[0].media_type == "application/pdf":
+        pages = render_pdf(files[0]) if TILE_IMAGES else None
+        return (pages, True) if pages else ([], False)
+    return [f for f in files if f.media_type.startswith("image/")], False
+
+
 def _prepare(files: list[base.ScanFile]) -> tuple[list[base.ScanFile], list[str], bool, Zooms, list[base.ScanFile]]:
     """prepare, plus the whole pages as images (for the dates read; empty when none opens as one)."""
-    if files and files[0].media_type == "application/pdf" and TILE_IMAGES:
-        pages = render_pdf(files[0])
-        if pages:
-            out, labels = tile_photos(pages, noun="Page")
-            return out, labels, True, _zooms(pages[0]), pages
+    pages, rendered = _page_images(files)
+    if rendered:
+        out, labels = tile_photos(pages, noun="Page")
+        return out, labels, True, _zooms(pages[0]), pages
+    if files and files[0].media_type == "application/pdf":
         return files, [], False, [], []
     out, labels = tile_photos(files)
-    images = [f for f in files if f.media_type.startswith("image/")]
-    return out, labels, False, _zooms(files[0]) if files and labels else [], images
+    return out, labels, False, _zooms(files[0]) if files and labels else [], pages
 
 
 def _with_zoom(files: list[base.ScanFile], labels: list[str], zooms: Zooms) -> tuple[list[base.ScanFile], list[str]]:
@@ -1212,34 +1240,234 @@ def _with_zoom(files: list[base.ScanFile], labels: list[str], zooms: Zooms) -> t
     return [*files, *(z for _, z in zooms)], [*labels, *(label for label, _ in zooms)]
 
 
+# ── the reading model ──────────────────────────────────────────────────────
+# Paper 6869 (2026-12-17; the back photographed first, then the front sideways, 960 x 1280): read by
+# anthropic_model (Haiku 4.5) the front was "not a permit"; with the front first, 1 of 30 tick boxes was
+# right, and 16 of 30 with the front turned upright: it put Yes / Done nearly everywhere. Opus 5.5 read
+# the upright front right in every box. So the JSL form is read by settings.ptw_scan_jsl_model, from
+# photos sorted and turned upright (sort_pages) and enlarged (TILES_ENLARGED). An empty setting is
+# the old read.
+READ_TIMEOUT_S = 75.0  # the stronger model thinks first: ~10-30 s a side. The portal waits 110 s in all.
+_SEES_2576 = ("claude-opus-5", "claude-sonnet-5", "claude-fable-5", "claude-mythos-5", "claude-opus-4-7",
+              "claude-opus-4-8")
+
+
+def reader() -> tuple[str | None, str | None]:
+    """(model, effort) of the JSL reads; (None, None) = the old read on settings.anthropic_model."""
+    from app.core.config import get_settings  # noqa: PLC0415
+
+    s = get_settings()
+    model = (s.ptw_scan_jsl_model or "").strip()
+    return (model, (s.ptw_scan_jsl_effort or "medium").strip()) if model else (None, None)
+
+
+def tile_size(model: str | None) -> TileSize:
+    if model is None:
+        return TILES
+    return TILES_ENLARGED if model.startswith(_SEES_2576) else TILES_ENLARGED_1568
+
+
+# ── sorting the photos ─────────────────────────────────────────────────────
+# Read as sent, a sideways page goes whole and turned (no strips, no enlarged date line), and the date
+# crops are cut from whichever photo came first. Asked where the top of each page is, the models were
+# right 2-3 times in 4 (paper 6869 in four turns); shown each photo turned four ways and asked which copy
+# reads upright, 4 in 4 (Opus 5.5 and Sonnet 5.5 at low effort, 2-4 s, ~4,000 tokens for two photos).
+# The sides found also send each read only its own page, which halves what each read is sent.
+SORT_EDGE = 640
+SORT_TIMEOUT_S = 20.0
+_TURNS = {"A": 0, "B": 90, "C": 180, "D": 270}  # copy -> degrees the photo is turned anticlockwise
+SORT_SYSTEM = """You sort photos of a two-sided paper "Common Work Permit" form of Jindal Stainless before it is read.
+The FRONT side starts with the heading "Jindal Stainless Limited, Hisar ... COMMON WORK PERMIT" and has Safety Checks,
+PERSONS ON THE JOB and DECLARATION. The BACK side starts with "BACK SIDE: PRECAUTIONS CHECKLIST".
+Each photo is shown four times, turned four ways, as copies A, B, C and D. For each photo say which side it is
+("front", "back", or "other" for anything else) and which copy shows the page upright: its printed text reads
+normally, left to right, with the heading at the top."""
+SORT_SCHEMA = {
+    "type": "object",
+    "properties": {"photos": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"photo": {"type": "integer"}, "side": {"type": "string", "enum": ["front", "back", "other"]},
+                       "upright": {"type": "string", "enum": list(_TURNS)}},
+        "required": ["photo", "side", "upright"], "additionalProperties": False}}},
+    "required": ["photos"], "additionalProperties": False,
+}
+
+
+@dataclass
+class Sorted:
+    fronts: list[base.ScanFile]
+    backs: list[base.ScanFile]
+    others: list[base.ScanFile]
+    turned: list[int]  # degrees each page was turned anticlockwise, in the order sent
+
+
+def _open(page: base.ScanFile) -> Any:
+    from PIL import Image, ImageOps  # noqa: PLC0415
+
+    return ImageOps.exif_transpose(Image.open(io.BytesIO(page.data))).convert("RGB")
+
+
+def _sort_content(pages: list[base.ScanFile]) -> list[dict[str, Any]] | None:
+    """Each page as four small copies, turned 0 / 90 / 180 / 270 degrees anticlockwise. None when a
+    page does not open as an image."""
+    from PIL import Image  # noqa: PLC0415
+
+    content: list[dict[str, Any]] = []
+    for i, p in enumerate(pages, 1):
+        try:
+            im = _open(p)
+        except Exception:  # noqa: BLE001
+            return None
+        sc = min(1.0, SORT_EDGE / max(im.size))
+        im = im.resize((max(1, round(im.width * sc)), max(1, round(im.height * sc))), Image.LANCZOS)
+        for letter, deg in _TURNS.items():
+            buf = io.BytesIO()
+            im.rotate(deg, expand=True).save(buf, "JPEG", quality=80)
+            content += [{"type": "text", "text": f"Photo {i}, copy {letter}:"},
+                        base.image_block(base.ScanFile(f"{p.name} ({letter})", "image/jpeg", buf.getvalue()))]
+    content.append({"type": "text", "text": "Return the JSON object."})
+    return content
+
+
+def _turn(page: base.ScanFile, degrees: int) -> base.ScanFile:
+    """The page turned upright (degrees anticlockwise)."""
+    if not degrees:
+        return page
+    from PIL import Image  # noqa: PLC0415
+
+    turn = {90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_270}[degrees]
+    buf = io.BytesIO()
+    _open(page).transpose(turn).save(buf, "JPEG", quality=92)
+    return base.ScanFile(f"{page.name} (turned upright)", "image/jpeg", buf.getvalue())
+
+
+def _sorted(pages: list[base.ScanFile], reply: dict[str, Any]) -> Sorted:
+    by_no = {p.get("photo"): p for p in (reply.get("photos") or []) if isinstance(p, dict)}
+    out = Sorted([], [], [], [])
+    for i, page in enumerate(pages, 1):
+        r = by_no.get(i) or {}
+        deg = _TURNS.get(r.get("upright"), 0)
+        out.turned.append(deg)
+        side = r.get("side")
+        {"front": out.fronts, "back": out.backs}.get(side, out.others).append(_turn(page, deg))
+    return out
+
+
+async def sort_pages(pages: list[base.ScanFile], model: str) -> Sorted | None:
+    """Which page is the front and which the back, each turned upright. None when it cannot be told
+    (the pages are then read as sent). Never raises."""
+    if not pages:
+        return None
+    try:
+        content = await asyncio.to_thread(_sort_content, pages)
+        if content is None:
+            return None
+        from app.services.ai.anthropic_client import _get_client  # noqa: PLC0415
+
+        client = _get_client()
+        if client is None:
+            return None
+        extra = ({"betas": ["server-side-fallback-2026-07-01"], "extra_body": {"fallbacks": "default"}}
+                 if model.startswith(base._FALLBACK_MODELS) else {})
+        started = time.monotonic()
+        msg = await asyncio.to_thread(
+            client.with_options(timeout=SORT_TIMEOUT_S, max_retries=0).beta.messages.create,
+            model=model, max_tokens=base.THINKING_MAX_TOKENS, system=SORT_SYSTEM,
+            messages=[{"role": "user", "content": content}],
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": SORT_SCHEMA}}, **extra)
+        reply = base.parse_model_json(base._response_text(msg)) if msg.stop_reason not in ("refusal", "max_tokens") else None
+        usage = getattr(msg, "usage", None)
+        if not isinstance(reply, dict):
+            log.warning("jsl sort pages: no answer (stop=%s)", msg.stop_reason)
+            return None
+        out = await asyncio.to_thread(_sorted, pages, reply)
+        log.info("jsl sort pages: model=%s pages=%d fronts=%d backs=%d others=%d turned=%s latency_ms=%d "
+                 "tokens_in=%s tokens_out=%s", getattr(msg, "model", model), len(pages), len(out.fronts),
+                 len(out.backs), len(out.others), out.turned, int((time.monotonic() - started) * 1000),
+                 getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
+        return out
+    except Exception as e:  # noqa: BLE001  (the pages are read as sent)
+        log.warning("jsl sort pages failed: %s: %s", type(e).__name__, str(e)[:300])
+        return None
+
+
+@dataclass
+class Plan:
+    """What each read is sent."""
+    front: tuple[list[base.ScanFile], list[str]]
+    back: tuple[list[base.ScanFile], list[str]] | None  # None: the photos have no back side, it is not read
+    dates: list[base.ScanFile]                          # whole pages for the dates read, front first
+    rendered: bool
+    model: str | None = None
+    effort: str | None = None
+    timeout_s: float = CALL_TIMEOUT_S
+
+
+async def plan(files: list[base.ScanFile]) -> Plan:
+    model, effort = reader()
+    if model is None:  # the old read: the photos as sent, every page to both reads
+        out, labels, rendered, zoom, pages = await asyncio.to_thread(_prepare, files)
+        return Plan(_with_zoom(out, labels, zoom), (out, labels), pages, rendered)
+    pages, rendered = await asyncio.to_thread(_page_images, files)
+    if not pages:  # a PDF that does not render: the document goes as it is
+        return Plan((files, []), (files, []), [], False, model, effort, READ_TIMEOUT_S)
+    srt = await sort_pages(pages, model)
+    noun = "Page" if rendered else "Photo"
+    size = tile_size(model)
+    if srt is None:
+        fronts = backs = everything = pages
+        front_noun = back_noun = noun
+    else:
+        everything = [*srt.fronts, *srt.others, *srt.backs]
+        fronts = srt.fronts or everything
+        # No back among them: the others may be it; only front pages: there is none to read.
+        backs = srt.backs or (srt.others if srt.fronts else everything)
+        front_noun = f"Front side {noun.lower()}" if srt.fronts else noun
+        back_noun = f"Back side {noun.lower()}" if srt.backs else noun
+
+    def tiles(group: list[base.ScanFile], label: str) -> tuple[list[base.ScanFile], list[str]]:
+        return tile_photos(group, noun=label, size=size)
+
+    front_files, front_labels = await asyncio.to_thread(tiles, fronts, front_noun)
+    zoom = await asyncio.to_thread(_zooms, fronts[0])
+    back = await asyncio.to_thread(tiles, backs, back_noun) if backs else None
+    return Plan(_with_zoom(front_files, front_labels, zoom), back, everything, rendered, model, effort, READ_TIMEOUT_S)
+
+
+def _read(p: Plan, part: tuple[list[base.ScanFile], list[str]], *, today: str, plant_name: str | None, system: str,
+          max_tokens: int, label: str):  # noqa: ANN202
+    files, labels = part
+    return base.extract(files, today=today, plant_name=plant_name, system=system, max_tokens=max_tokens, label=label,
+                        labels=labels, timeout_s=p.timeout_s, attempts=CALL_ATTEMPTS, model=p.model, effort=p.effort)
+
+
 async def read_front(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, str]:
     """The front only (declaration and closure): enough to close a paper permit from the
     closed paper, at half the cost of reading both sides. The dates read runs beside it."""
-    files, labels, rendered, zoom, pages = await asyncio.to_thread(_prepare, files)
-    files, labels = _with_zoom(files, labels, zoom)
-    front_task = base.extract(files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
-                              max_tokens=MAX_TOKENS_FRONT, label="jsl closure scan", labels=labels,
-                              timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
-    (raw, method), dates = await asyncio.gather(front_task, jsl_dates.read_dates(pages, today=today))
+    p = await plan(files)
+    front_task = _read(p, p.front, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
+                       max_tokens=MAX_TOKENS_FRONT, label="jsl closure scan")
+    (raw, method), dates = await asyncio.gather(front_task, jsl_dates.read_dates(p.dates, today=today))
     jsl_dates.merge(raw, dates)
-    return raw, ("pdf_pages" if rendered else method)
+    return raw, ("pdf_pages" if p.rendered else method)
+
+
+async def _no_back() -> tuple[dict, str]:
+    return {"isBackSide": False}, "none"
 
 
 async def read_permit(files: list[base.ScanFile], *, today: str, plant_name: str | None) -> tuple[dict, dict, str]:
     """The front, the back and the dates (jsl_dates) read in parallel. The front is required; a failed
     back read degrades to 'back side not read', a failed dates read to the front's own dates."""
-    files, labels, rendered, zoom, pages = await asyncio.to_thread(_prepare, files)
-    front_files, front_labels = _with_zoom(files, labels, zoom)
-    front_task = base.extract(front_files, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
-                              max_tokens=MAX_TOKENS_FRONT, label="jsl scan front", labels=front_labels,
-                              timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
-    back_task = base.extract(files, today=today, plant_name=plant_name, system=BACK_SYSTEM,
-                             max_tokens=MAX_TOKENS_BACK, label="jsl scan back", labels=labels,
-                             timeout_s=CALL_TIMEOUT_S, attempts=CALL_ATTEMPTS)
-    front_res, back_res, dates = await asyncio.gather(front_task, back_task, jsl_dates.read_dates(pages, today=today),
+    p = await plan(files)
+    front_task = _read(p, p.front, today=today, plant_name=plant_name, system=FRONT_SYSTEM,
+                       max_tokens=MAX_TOKENS_FRONT, label="jsl scan front")
+    back_task = (_read(p, p.back, today=today, plant_name=plant_name, system=BACK_SYSTEM, max_tokens=MAX_TOKENS_BACK,
+                       label="jsl scan back") if p.back else _no_back())
+    front_res, back_res, dates = await asyncio.gather(front_task, back_task, jsl_dates.read_dates(p.dates, today=today),
                                                       return_exceptions=True)
     if isinstance(front_res, BaseException):
         raise front_res
     back_raw = back_res[0] if not isinstance(back_res, BaseException) else {}
     jsl_dates.merge(front_res[0], None if isinstance(dates, BaseException) else dates)
-    return front_res[0], back_raw, ("pdf_pages" if rendered else front_res[1])
+    return front_res[0], back_raw, ("pdf_pages" if p.rendered else front_res[1])

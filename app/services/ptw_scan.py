@@ -56,6 +56,11 @@ VISION_MAX_RAW = 3_750_000             # API cap is 5 MB base64
 CALL_TIMEOUT_S = 20.0                  # the browser proxy gives up at 26 s
 TEXT_FALLBACK_MIN_LEFT_S = 6.0
 MAX_TOKENS = 3000
+# A read with an effort level (a model that always thinks, e.g. claude-opus-5-5): its thinking counts
+# against max_tokens, so the reply gets this much room at least.
+THINKING_MAX_TOKENS = 16000
+# Models that take the server-side refusal fallback (a declined read is re-run on another model).
+_FALLBACK_MODELS = ("claude-opus-5", "claude-sonnet-5-5", "claude-fable-5")
 LOW_CONFIDENCE = 0.7
 OTHER_PLANT_WARNING = "The form names plant"
 
@@ -239,14 +244,22 @@ def parse_model_json(raw: str) -> dict[str, Any] | None:
 
 
 async def _call(client: Any, model: str, content: list[dict[str, Any]], timeout: float,
-                system: str = EXTRACTION_SYSTEM, max_tokens: int = MAX_TOKENS) -> tuple[str, Any]:
-    msg = await asyncio.to_thread(
-        client.with_options(timeout=timeout, max_retries=0).messages.create,
-        model=model, max_tokens=max_tokens, system=system,
-        messages=[{"role": "user", "content": content}],
-    )
-    if getattr(msg, "stop_reason", None) == "max_tokens":
-        log.warning("ptw scan: reply cut off at max_tokens=%s", max_tokens)
+                system: str = EXTRACTION_SYSTEM, max_tokens: int = MAX_TOKENS, effort: str | None = None) -> tuple[str, Any]:
+    opts = client.with_options(timeout=timeout, max_retries=0)
+    if effort:  # a model that thinks: its depth is set by effort, a refused read falls back to another model
+        max_tokens = max(max_tokens, THINKING_MAX_TOKENS)
+        extra = ({"betas": ["server-side-fallback-2026-07-01"], "extra_body": {"fallbacks": "default"}}
+                 if model.startswith(_FALLBACK_MODELS) else {})
+        msg = await asyncio.to_thread(
+            opts.beta.messages.create, model=model, max_tokens=max_tokens, system=system,
+            messages=[{"role": "user", "content": content}], output_config={"effort": effort}, **extra)
+    else:
+        msg = await asyncio.to_thread(
+            opts.messages.create, model=model, max_tokens=max_tokens, system=system,
+            messages=[{"role": "user", "content": content}],
+        )
+    if getattr(msg, "stop_reason", None) in ("max_tokens", "refusal"):
+        log.warning("ptw scan: reply stopped (%s), model=%s max_tokens=%s", msg.stop_reason, model, max_tokens)
     return _response_text(msg), getattr(msg, "usage", None)
 
 
@@ -266,10 +279,10 @@ def _retryable(e: Exception) -> bool:
 
 
 async def _call_retrying(client: Any, model: str, content: list[dict[str, Any]], timeout: float,
-                         system: str, max_tokens: int, attempts: int) -> tuple[str, Any]:
+                         system: str, max_tokens: int, attempts: int, effort: str | None = None) -> tuple[str, Any]:
     for n in range(max(1, attempts)):
         try:
-            return await _call(client, model, content, timeout, system, max_tokens)
+            return await _call(client, model, content, timeout, system, max_tokens, effort)
         except Exception as e:  # noqa: BLE001
             if n + 1 >= attempts or not _retryable(e):
                 raise
@@ -281,9 +294,11 @@ async def _call_retrying(client: Any, model: str, content: list[dict[str, Any]],
 async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
                   system: str = EXTRACTION_SYSTEM, max_tokens: int = MAX_TOKENS,
                   label: str = "ptw scan", labels: list[str] | None = None,
-                  timeout_s: float | None = None, attempts: int = 1) -> tuple[dict[str, Any], str]:
+                  timeout_s: float | None = None, attempts: int = 1, model: str | None = None,
+                  effort: str | None = None) -> tuple[dict[str, Any], str]:
     """Run the model. Returns (parsed JSON, method). Raises ScanError on failure.
-    `system` / `max_tokens` let a plant format read its own form (ptw_formats/jsl_scan.py).
+    `system` / `max_tokens` let a plant format read its own form (ptw_formats/jsl_scan.py), `model` /
+    `effort` with its own model (default settings.anthropic_model, no effort).
     `labels[i]`, when given, is a text line sent just before image i (e.g. "Photo 1, top half").
     `timeout_s` per call (default CALL_TIMEOUT_S); `attempts` > 1 retries a call the AI service
     refused or dropped (busy, rate-limited, connection reset), never one that timed out."""
@@ -294,7 +309,7 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
     client = _get_client()
     if client is None:
         raise ScanError("AI_NOT_CONFIGURED", 503)
-    model = get_settings().anthropic_model
+    model = model or get_settings().anthropic_model
     ctx = {"type": "text", "text": context_text(today, plant_name)}
     started = time.monotonic()
     method = "vision"
@@ -307,7 +322,8 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
         doc = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                                   "data": base64.b64encode(files[0].data).decode()}}
         try:
-            raw, usage = await _call_retrying(client, model, [doc, ctx], call_timeout, system, max_tokens, attempts)
+            raw, usage = await _call_retrying(client, model, [doc, ctx], call_timeout, system, max_tokens, attempts,
+                                              effort)
         except Exception as e:  # noqa: BLE001
             err = e
         if err is not None or parse_model_json(raw) is None:
@@ -322,7 +338,8 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
             method, err = "pdf_text", None
             try:
                 raw, usage = await _call(client, model, [{"type": "text", "text": "PERMIT TEXT (extracted from PDF):\n"
-                                                           + text[:60000]}, ctx], max(5.0, left - 1.0), system, max_tokens)
+                                                           + text[:60000]}, ctx], max(5.0, left - 1.0), system, max_tokens,
+                                         effort)
             except Exception as e:  # noqa: BLE001
                 err = e
     else:
@@ -332,7 +349,8 @@ async def extract(files: list[ScanFile], *, today: str, plant_name: str | None,
                 blocks.append({"type": "text", "text": labels[i]})
             blocks.append(image_block(f))
         try:
-            raw, usage = await _call_retrying(client, model, [*blocks, ctx], call_timeout, system, max_tokens, attempts)
+            raw, usage = await _call_retrying(client, model, [*blocks, ctx], call_timeout, system, max_tokens, attempts,
+                                              effort)
         except Exception as e:  # noqa: BLE001
             err = e
     latency_ms = int((time.monotonic() - started) * 1000)
